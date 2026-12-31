@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.4';
+    const VERSION = '0.1.5';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -59,7 +59,7 @@
     let pausedAt = 0;
     let progress = { time: -1, at: 0 };
     let lastLeadRestart = 0;
-    let station = { key: '', fields: {}, oldLogo: '', since: 0 };
+    let station = { key: '', fields: {}, oldName: '', oldLogo: '', since: 0 };
     let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
@@ -196,18 +196,21 @@
         return artwork;
     }
 
-    /** Returns the last value that stayed unchanged long enough, or undefined before that. */
-    function settle(name, value, now) {
+    /**
+     * Returns the last value that stayed unchanged long enough, or undefined before that.
+     * Values that always arrive complete are accepted at once.
+     */
+    function settle(name, value, now, complete = false) {
         const field = station.fields[name] ??= { value, at: now };
         if (field.value !== value) {
             field.value = value;
             field.at = now;
         }
-        if (now - field.at >= SETTLE_MS) field.settled = value;
+        if (complete || now - field.at >= SETTLE_MS) field.settled = value;
         return field.settled;
     }
 
-    /** Collects what the page knows about the station; runs also before playback starts. */
+    /** Collects what the page knows about the station. Runs from page load, so that Play finds it ready. */
     function observeStation() {
         const now = performance.now();
         const data = window.parsedData || {};
@@ -215,23 +218,28 @@
         const key = Number.isFinite(frequency) && frequency > 0 ? frequency.toFixed(2) : '';
         if (key !== station.key) {
             const oldLogo = station.key ? artworkCache.source : '';
-            station = { key, fields: {}, oldLogo, since: now };
+            station = { key, fields: {}, oldName: station.name || '', oldLogo, since: now };
         }
+        // After retuning, the server still sends the previous station name for a moment.
+        const name = cleanText(data.txInfo?.tx);
+        const nameReady = Boolean(name) && name !== station.oldName;
+        if (nameReady) station.name = name;
         const rawPs = String(data.ps ?? '');
         const ps = rawPs.includes('?') ? '' : cleanText(rawPs.replace(/_/g, ' '));
         // RadioText has two buffers that hold separate messages; the flag names the one on air.
         const texts = [cleanText(data.rt0), cleanText(data.rt1)];
         const text = Number(data.rt_flag) === 1 ? texts[1] || texts[0] : texts[0] || texts[1];
         const logo = stationLogo(key);
-        const title = settle('title', cleanText(data.txInfo?.tx) || ps, now);
+        const title = settle('title', name || ps, now, nameReady);
         const artist = settle('artist', text, now);
-        const logoSource = settle('logo', logo?.src ?? '', now);
+        const logoSource = settle('logo', logo?.src ?? '', now, Boolean(logo));
         if (logo && logo.src === logoSource) logoArtwork(logo);
 
         const label = key ? `${key} MHz` : '';
         return {
             now,
             key,
+            named: nameReady,
             complete: [title, artist, logoSource].every((value) => value !== undefined),
             title: title || (label ? `FM-DX · ${label}` : 'FM-DX'),
             artist: artist || label,
@@ -246,16 +254,17 @@
      */
     function publishMetadata(info) {
         if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
-        const { now, key, title, artist, artwork } = info;
+        const { now, key, named, title, artist, artwork } = info;
         const complete = info.complete || now - station.since >= INCOMPLETE_MS;
         if (published && published.key === key) {
-            if (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS)) return;
+            const nameArrived = named && !published.named;
+            if (!nameArrived && (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS))) return;
             if (published.title === title && published.artist === artist && published.artwork === artwork.src) {
                 published.complete = true;
                 return;
             }
         }
-        published = { key, title, artist, artwork: artwork.src, complete, at: now };
+        published = { key, named, title, artist, artwork: artwork.src, complete, at: now };
         try {
             navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: RECEIVER_NAME, artwork: [artwork] });
             note('metadata');
@@ -512,11 +521,6 @@
 
     // ---- mode switch ----
 
-    function setTicker(active) {
-        clearInterval(ticker);
-        ticker = active ? setInterval(tick, TICK_MS) : null;
-    }
-
     function updateButton() {
         const button = document.getElementById(BUTTON_ID);
         if (!button) return;
@@ -530,7 +534,7 @@
         note('disabled');
         stop();
         enabled = false;
-        setTicker(false);
+        clearInterval(ticker);
         document.getElementById(BUTTON_ID)?.remove();
         toast('warning', 'Not available on this server. Tap Play for standard audio.');
     }
@@ -553,13 +557,11 @@
         note('mode', { enabled: value });
         if (value) {
             enabled = true;
-            setTicker(true);
             if (stopStandardPlayer()) start();
         } else {
             const wasPlaying = wantPlay;
             stop();
             enabled = false;
-            setTicker(false);
             if (wasPlaying) startStandardPlayer();
         }
         try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0'); } catch (_) { /* storage unavailable */ }
@@ -583,7 +585,7 @@
         addButton(BUTTON_ID, 80, () => setEnabled(!enabled));
         if (debug) addButton(`${BUTTON_ID}-log`, 124, saveReport).textContent = 'Save log';
         updateButton();
-        setTicker(enabled);
+        ticker = setInterval(tick, TICK_MS);
         checkServer();
     }
 

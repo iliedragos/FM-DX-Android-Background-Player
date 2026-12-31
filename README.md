@@ -2,7 +2,7 @@
 
 FM-DX Webserver plugin that adds Android media player controls and keeps audio playing in the background.
 
-**Status: in development (0.1.4, test build).** On a Galaxy S25, the Android media player appears in Chrome and in
+**Status: in development (0.1.5, test build).** On a Galaxy S25, the Android media player appears in Chrome and in
 Samsung Internet. Playback with the screen locked has not been confirmed yet. See the [phone test](docs/PHONE_TEST.md)
 and the [lab results](docs/LAB_RESULTS.md).
 

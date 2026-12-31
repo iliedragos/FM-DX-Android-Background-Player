@@ -2,6 +2,11 @@
 
 All versions so far are test builds.
 
+## 0.1.5 - 2026-12-31
+
+- The station name and logo appear as soon as playback starts, instead of the frequency for the first seconds.
+- Station details are collected from page load, also while background mode is off.
+
 ## 0.1.4 - 2026-12-31
 
 - Resuming from the notification no longer closes and reopens the Android player: the previous player stays until the

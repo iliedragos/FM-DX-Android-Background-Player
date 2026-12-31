@@ -494,3 +494,38 @@ test('the unlocked element survives an error after the fallback', async () => {
     assert.deepEqual(p.live(), [first]);
     assert.deepEqual([first.plays, first.paused], [3, false]);
 });
+
+test('station name and logo are shown from the first moment', async () => {
+    const p = page();
+    p.context.parsedData = { freq: '91.600', ps: 'PLAY', rt0: 'Part', rt1: '', txInfo: { tx: 'Play Radio' } };
+    p.setLogo({ src: 'http://host/logos/E190.png', frequency: '91.6' });
+    p.standardPlay();
+    p.toggle();
+    const { title, artist, artwork } = p.context.navigator.mediaSession.metadata;
+    assert.deepEqual([title, artist, artwork[0].src], ['Play Radio', '91.60 MHz', 'data:image/png;base64,LOGO']);
+});
+
+test('after retuning, the old name is not shown and the new one appears without delay', async () => {
+    const p = page({ stored: '1' });
+    const title = () => p.context.navigator.mediaSession.metadata.title;
+    const run = async (ms) => { for (let t = 0; t < ms; t += 2000) { p.audio().currentTime++; await p.advance(2000); } };
+    p.context.parsedData = { freq: '91.600', ps: '', rt0: '', rt1: '', txInfo: { tx: 'Play Radio' } };
+    p.click();
+    assert.equal(title(), 'Play Radio');
+    await run(10000);
+    p.context.parsedData = { ...p.context.parsedData, freq: '100.100' };
+    await run(2000);
+    assert.equal(title(), 'FM-DX · 100.10 MHz');
+    p.context.parsedData = { ...p.context.parsedData, txInfo: { tx: 'Other Radio' } };
+    await run(2000);
+    assert.equal(title(), 'Other Radio');
+});
+
+test('details are collected while the mode is off', async () => {
+    const p = page();
+    p.context.parsedData = { freq: '91.600', ps: '', rt0: 'Full text', rt1: '', txInfo: { tx: 'Play Radio' } };
+    await p.advance(8000);
+    p.standardPlay();
+    p.toggle();
+    assert.equal(p.context.navigator.mediaSession.metadata.artist, 'Full text');
+});
