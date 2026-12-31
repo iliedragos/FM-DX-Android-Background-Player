@@ -1,4 +1,4 @@
-# Lab results, 0.1.3
+# Lab results, 0.1.4
 
 31 December 2026. Real FM-DX Webserver processes on Linux with a generated audio source and no tuner. Browser: headless
 desktop Chrome 159 with an Android user agent. **This is not a phone test.** It cannot confirm background playback,
@@ -33,6 +33,7 @@ Element clock drift in background mode was 11 ms over 428 s. The planned 30-minu
 | Check | Result |
 | --- | --- |
 | Pause for 310 s, then Play through the registered media handlers (0.1.0) | Resumed on a new live connection |
+| Resume, as seen by the operating system (Chrome on Linux, 3 times) | Paused to Playing directly; 0.1.3 closed the player for about 2 s |
 | Server stopped and restarted | Recovered automatically after 2 retries |
 | Plugin enabled without its server part | Switch hidden, original player works |
 | Slow client (automated test) | Disconnected; the other listener received every byte |

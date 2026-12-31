@@ -2,6 +2,12 @@
 
 All versions so far are test builds.
 
+## 0.1.4 - 2026-12-31
+
+- Resuming from the notification no longer closes and reopens the Android player: the previous player stays until the
+  new live connection is audible. Reconnecting while playing works the same way.
+- The Android player is confirmed in Samsung Internet.
+
 ## 0.1.3 - 2026-12-31
 
 - Station name, RadioText and logo are sent to the media controls together, after they stay unchanged for 5 seconds,

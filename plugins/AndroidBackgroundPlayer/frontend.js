@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.3';
+    const VERSION = '0.1.4';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -49,6 +49,8 @@
     let enabled = false;
     let wantPlay = false;
     let audio = null;
+    // The previous element. It keeps the Android player open until the new connection is audible.
+    let outgoing = null;
     let generation = 0;
     let retries = 0;
     let everPlayed = false;
@@ -61,6 +63,12 @@
     let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
+    // Elements that have been heard. The browser accepts them for playback again.
+    const heard = new WeakSet();
+    // The outgoing element still plays while a connection that lags behind is replaced.
+    let outgoingPlays = false;
+    // Lets the server recognise the short overlap between two connections of this page.
+    const CLIENT_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, '0')).join('');
     let lastClockSample = 0;
     const log = [];
     const startups = [];
@@ -275,27 +283,49 @@
         retryTimer = null;
     }
 
-    function releaseElement() {
-        generation++;
-        if (!audio) return;
-        const old = audio;
-        audio = null;
-        old.pause();
-        old.removeAttribute('src');
-        old.load();
-        old.remove();
+    function discard(element) {
+        if (!element) return;
+        element.pause();
+        element.removeAttribute('src');
+        element.load();
+        element.remove();
     }
 
-    function ensureElement() {
-        if (audio) return audio;
+    function releaseOutgoing() {
+        const old = outgoing;
+        outgoing = null;
+        outgoingPlays = false;
+        discard(old);
+    }
+
+    function releaseElements() {
+        generation++;
+        const old = audio;
+        audio = null;
+        discard(old);
+        releaseOutgoing();
+    }
+
+    function createElement() {
         const element = new Audio();
         element.preload = 'none';
         const on = (type, handler) => element.addEventListener(type, () => {
+            if (element === outgoing && type === 'pause' && outgoingPlays && !element.error) {
+                // A call or another player interrupted the only audible element.
+                outgoingPlays = false;
+                note('pause-outgoing');
+                pause();
+                return;
+            }
             if (element !== audio) return;
             note(type, type === 'error' ? { code: element.error?.code } : undefined);
             handler?.();
         });
         on('playing', () => {
+            // A late event must not undo a pause.
+            if (!wantPlay || element.paused) return;
+            heard.add(element);
+            releaseOutgoing();
             if (connectedAt) {
                 startups.push(Math.round(performance.now() - connectedAt));
                 if (startups.length > MAX_LOG) startups.shift();
@@ -332,7 +362,6 @@
         // Kept in the page, because some browsers track only attached media elements.
         element.hidden = true;
         document.body.appendChild(element);
-        audio = element;
         return element;
     }
 
@@ -344,20 +373,42 @@
         setPlayIcon(false);
     }
 
+    /**
+     * Opens a new live connection. Changing the source of the only element would leave the
+     * browser without a player for a moment, and Android would close and reopen its controls.
+     */
     function connect() {
         clearRetry();
-        const element = ensureElement();
+        if (audio && heard.has(audio)) {
+            releaseOutgoing();
+            outgoing = audio;
+            outgoingPlays = !audio.paused && !audio.error && !audio.ended;
+        } else discard(audio);
+        audio = createElement();
+        play(audio);
+    }
+
+    function play(element) {
         const current = ++generation;
         pausedAt = 0;
         connectedAt = performance.now();
         progress = { time: -1, at: connectedAt };
         element.volume = pageVolume();
         // A new URL per connection guarantees the live signal instead of buffered audio.
-        element.src = `${STREAM_URL}?t=${Date.now()}`;
+        element.src = `${STREAM_URL}?c=${CLIENT_ID}&t=${Date.now()}`;
         Promise.resolve(element.play()).catch((error) => {
             if (current !== generation || !wantPlay) return;
             note('play-rejected', { name: error.name });
             if (error.name !== 'NotAllowedError') return; // the element reports media errors itself
+            if (outgoing) {
+                // This browser allows playback only on the element that the user started.
+                discard(audio);
+                audio = outgoing;
+                outgoing = null;
+                outgoingPlays = false;
+                play(audio);
+                return;
+            }
             stop();
             toast('warning', 'Tap Play to resume.');
         });
@@ -369,6 +420,9 @@
         wantPlay = true;
         retries = 0;
         setPlayIcon(true);
+        // Never let audio buffered before the pause be heard while the live signal loads.
+        audio?.pause();
+        setPlaybackState('playing');
         setSessionHandlers(true);
         publishMetadata(observeStation());
         note('start');
@@ -383,7 +437,9 @@
     function pause() {
         if (!audio || !wantPlay) return;
         markPaused();
+        outgoingPlays = false;
         audio.pause();
+        outgoing?.pause();
     }
 
     function stop() {
@@ -392,7 +448,7 @@
         pausedAt = 0;
         published = null;
         clearRetry();
-        releaseElement();
+        releaseElements();
         setSessionHandlers(false);
         setPlaybackState('none');
         if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
@@ -549,7 +605,8 @@
         else start();
     }, true);
     document.addEventListener('input', (event) => {
-        if (audio && event.target.id === 'volumeSlider') audio.volume = pageVolume();
+        if (event.target.id !== 'volumeSlider') return;
+        for (const element of [audio, outgoing]) if (element) element.volume = pageVolume();
     });
     document.addEventListener('visibilitychange', () => { if (enabled) note('visibility'); });
     window.addEventListener('pageshow', (event) => { if (event.persisted) note('pageshow'); });

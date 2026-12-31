@@ -23,6 +23,7 @@ const MAX_LISTENERS_PER_IP = 4;
 const MAX_BUFFERED_SECONDS = 16;
 const BITRATE_KBPS = Math.min(320, Math.max(32, Number.parseInt(serverConfig.audio?.audioBitrate, 10) || 128));
 const MAX_BUFFERED_BYTES = MAX_BUFFERED_SECONDS * BITRATE_KBPS * 1000 / 8;
+const CLIENT_ID = /^[0-9a-f]{24}$/;
 const MAX_SYNC_BYTES = 8 * 1024;
 const BAN_RECHECK_MS = 30 * 1000;
 // Network lookups may use a rate-limited service, so they are repeated less often.
@@ -103,10 +104,11 @@ function findFrameStart(buffer) {
 
 /** Implements the part of the 3LAS StreamClient interface that the MP3 provider uses. */
 class HttpListener {
-    constructor(request, response, client, onClose) {
+    constructor(request, response, client, id, onClose) {
         this.request = request;
         this.response = response;
         this.client = client;
+        this.id = id;
         this.pending = Buffer.alloc(0);
         this.synced = false;
         this.closed = false;
@@ -166,12 +168,13 @@ function createHandler(server) {
     const refuse = (response, status, message) => {
         response.status(status).set('Cache-Control', 'no-store').type('text/plain').send(message);
     };
-    const overLimit = (client) => {
-        if (listeners.size >= MAX_LISTENERS) return true;
-        if (client.isLocal) return false;
-        let count = 0;
-        for (const listener of listeners) if (listener.client.ip === client.ip) count++;
-        return count >= MAX_LISTENERS_PER_IP;
+    // A page keeps its previous connection until the next one is audible, so one connection
+    // with the same identifier and address takes no additional place.
+    const overLimit = (client, id) => {
+        const own = [...listeners].filter((listener) => listener.client.ip === client.ip);
+        const replaced = id && own.filter((listener) => listener.id === id).length === 1 ? 1 : 0;
+        if (listeners.size - replaced >= MAX_LISTENERS) return true;
+        return !client.isLocal && own.length - replaced >= MAX_LISTENERS_PER_IP;
     };
 
     return async (request, response) => {
@@ -184,7 +187,8 @@ function createHandler(server) {
         }
         if (response.destroyed) return;
         if (banned || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
-        if (overLimit(client)) {
+        const id = typeof request.query?.c === 'string' && CLIENT_ID.test(request.query.c) ? request.query.c : '';
+        if (overLimit(client, id)) {
             response.set('Retry-After', '30');
             return refuse(response, 503, 'Too many listeners');
         }
@@ -200,7 +204,7 @@ function createHandler(server) {
 
         request.socket.setNoDelay(true);
         response.flushHeaders();
-        const listener = new HttpListener(request, response, client, (closed) => {
+        const listener = new HttpListener(request, response, client, id, (closed) => {
             listeners.delete(closed);
             clients.delete(closed);
         });

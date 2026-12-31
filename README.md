@@ -2,9 +2,9 @@
 
 FM-DX Webserver plugin that adds Android media player controls and keeps audio playing in the background.
 
-**Status: in development (0.1.3, test build).** On a Galaxy S25, Chrome shows the Android media player with title and
-Pause (seen with 0.1.1). Samsung Internet does not show it yet; the cause is not known. Playback with the screen locked
-has not been confirmed. See the [phone test](docs/PHONE_TEST.md) and the [lab results](docs/LAB_RESULTS.md).
+**Status: in development (0.1.4, test build).** On a Galaxy S25, the Android media player appears in Chrome and in
+Samsung Internet. Playback with the screen locked has not been confirmed yet. See the [phone test](docs/PHONE_TEST.md)
+and the [lab results](docs/LAB_RESULTS.md).
 
 ## How it works
 
@@ -58,7 +58,6 @@ Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `
 | No **Background** switch | Use an Android browser. Restart the server after enabling the plugin and look for the console line above. |
 | No player on a computer | Expected. The notification player is an Android feature. |
 | No audio with Background on | Open `/android-background-player/live.mp3` on the receiver's address. If it does not play, check the server or its proxy. |
-| No player in Samsung Internet | Known issue, not solved. Enable **Useful features > Background play** and the browser's **Media** notifications, or use Chrome. |
 | Station logo missing | Install the Station Logo plugin. Unknown stations show the FM-DX image. |
 | Something else | Add `?abpDebug=1` to the address, repeat the problem, tap **Save log** and attach the file to an issue. |
 
@@ -68,13 +67,13 @@ Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `
 - Equalizer, VU meter, analyser and recorder plugins that read the original player get no signal in this mode.
 - The switch appears only in Android browsers. Add `?abpDebug=1` to the address to show it elsewhere and to add a
   **Save log** button. The log holds timings, events and the browser identification; it has no addresses or RDS text.
-- In Samsung Internet, enable **Useful features > Background play** in the browser first.
 - The station name in the media controls may become outdated while Android suspends the page.
 
 ## Server limits
 
 `GET /android-background-player/live.mp3` applies the FM-DX ban lists, refuses embedding from other sites, and allows
-50 listeners in total and 4 per public address. A client more than 16 seconds behind is disconnected. Embedding cannot be detected on plain
+50 listeners in total and 4 per public address. A page that reconnects may briefly hold two
+connections, which count as one. A client more than 16 seconds behind is disconnected. Embedding cannot be detected on plain
 HTTP behind a proxy that does not send `X-Forwarded-Host`. Like the
 FM-DX audio WebSocket, the stream needs no login, so any player that knows the address can open it.
 

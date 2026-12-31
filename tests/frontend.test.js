@@ -32,6 +32,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
             Object.assign(this, { paused: true, ended: false, error: null, currentTime: 0, volume: 1, events: {}, plays: 0, reject: null });
             this.buffered = { length: 0 };
             this.url = '';
+            this.reject = FakeAudio.reject;
             elements.push(this);
         }
         get src() { return this.url; }
@@ -41,14 +42,15 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         fire(type) { this.events[type]?.(); }
         play() { this.plays++; this.paused = false; return this.reject ? Promise.reject(this.reject) : Promise.resolve(); }
         pause() { this.paused = true; }
+        hear() { assert.deepEqual([this.plays > 0, this.paused], [true, false], 'the element must be playing'); this.fire('playing'); }
         removeAttribute() { this.src = ''; }
         load() {}
         remove() { this.attached = false; }
     }
-    FakeAudio.next = null;
+    FakeAudio.reject = null;
     const slider = { value: '0.4' };
     const context = {
-        console, URL, URLSearchParams, Promise, Audio: FakeAudio,
+        console, crypto: globalThis.crypto, Uint8Array, URL, URLSearchParams, Promise, Audio: FakeAudio,
         performance: { now: () => now },
         Date: class extends Date { static now() { return now; } },
         location: { search },
@@ -105,6 +107,9 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         standardPlay: () => vm.runInContext('createStream()', context),
         stored: () => stored,
         audio: () => elements.at(-1),
+        plays: () => elements.reduce((total, item) => total + item.plays, 0),
+        live: () => elements.filter((item) => item.attached),
+        rejectNew: (error) => { FakeAudio.reject = error; },
         lock: (value) => { for (const timer of timers.values()) timer.at += value - now; now = value; }
     };
 }
@@ -128,7 +133,7 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
     assert.equal(p.stream(), null);
     assert.deepEqual([p.calls.contextClosed, p.calls.wakeReleased], [1, 1]);
     assert.equal(p.elements.length, 1);
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
     assert.equal(p.audio().attached, true);
     assert.equal(p.audio().volume, 0.4);
     assert.equal(p.stored(), '1');
@@ -142,7 +147,7 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
 test('page button toggles playback and never reaches the core handler', () => {
     const p = page({ stored: '1' });
     assert.equal(p.click(), true);
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
     assert.equal(p.icon.set.has('fa-stop'), true);
     assert.equal(p.click(), true);
     assert.equal(p.audio().src, '');
@@ -153,17 +158,21 @@ test('page button toggles playback and never reaches the core handler', () => {
 test('session pause keeps the element and play returns to a new live connection', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     const first = p.audio().src;
     p.handlers.pause();
     p.audio().fire('pause');
     assert.equal(p.audio().paused, true);
     assert.equal(p.context.navigator.mediaSession.playbackState, 'paused');
     await p.advance(5 * 60 * 1000);
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
     p.handlers.play();
-    assert.equal(p.elements.length, 1);
-    assert.equal(p.audio().plays, 2);
+    assert.deepEqual([p.elements[0].plays, p.elements[0].paused, p.audio().plays], [1, true, 1]);
+    assert.equal(p.live().length, 2, 'the paused element keeps the Android player open');
+    assert.equal(p.elements[0].src, first);
+    p.audio().hear();
+    assert.deepEqual(p.live(), [p.audio()]);
+    assert.equal(p.plays(), 2);
     assert.notEqual(p.audio().src, first);
     assert.equal(new URL(p.audio().src, 'http://h/').pathname, new URL(first, 'http://h/').pathname);
 });
@@ -180,32 +189,34 @@ test('a long pause releases the connection', async () => {
 test('a system interruption is respected; a system resume reconnects to live', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     p.audio().paused = true;
     p.audio().fire('pause');
     await p.advance(30000);
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
     p.audio().paused = false;
     p.audio().fire('play');
-    assert.equal(p.audio().plays, 2);
+    assert.equal(p.elements.length, 2);
+    assert.deepEqual([p.elements[0].plays, p.elements[0].paused], [1, true]);
+    assert.deepEqual([p.audio().plays, p.audio().paused], [1, false]);
 });
 
 test('retries are limited, and pause cancels them', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     p.audio().fail();
     await p.advance(1000);
-    assert.equal(p.audio().plays, 2);
+    assert.equal(p.plays(), 2);
     p.audio().fail();
     p.handlers.pause();
     await p.advance(60000);
-    assert.equal(p.audio().plays, 2);
+    assert.equal(p.plays(), 2);
 
     const q = page({ stored: '1' });
     q.click();
     for (let i = 0; i < 5; i++) { q.audio().fail(); await q.advance(5000); }
-    assert.equal(q.audio().plays, 3);
+    assert.equal(q.plays(), 3);
     assert.equal(q.click(), false, 'the original player gets the next click');
     assert.equal(q.calls.started, 1);
 });
@@ -213,10 +224,10 @@ test('retries are limited, and pause cancels them', async () => {
 test('a silent stall reconnects', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     const first = p.audio().src;
     await p.advance(20000);
-    assert.equal(p.audio().plays, 2);
+    assert.equal(p.plays(), 2);
     assert.notEqual(p.audio().src, first);
 });
 
@@ -227,7 +238,7 @@ test('playback far behind live reconnects', async () => {
     p.audio().buffered = { length: 1, end: () => p.audio().currentTime + 15 };
     const first = p.audio().src;
     await p.advance(2000);
-    assert.equal(p.audio().plays, 2);
+    assert.equal(p.plays(), 2);
     assert.notEqual(p.audio().src, first);
 });
 
@@ -235,7 +246,7 @@ test('a rejected play asks for a tap and stops retrying', async () => {
     const p = page({ stored: '1' });
     p.click();
     p.handlers.pause();
-    p.audio().reject = Object.assign(new Error('x'), { name: 'NotAllowedError' });
+    p.rejectNew(Object.assign(new Error('x'), { name: 'NotAllowedError' }));
     p.handlers.play();
     await flush();
     assert.equal(p.calls.toasts.at(-1)[1], 'Tap Play to resume.');
@@ -296,7 +307,7 @@ test('details that settled before Play need a single update', async () => {
 test('works without Media Session', () => {
     const p = page({ stored: '1', mediaSession: false });
     p.click();
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
     p.click();
 });
 
@@ -332,7 +343,7 @@ test('start time and clock samples are recorded separately', async () => {
     p.lock(60000);
     p.click();
     p.lock(61200);
-    p.audio().fire('playing');
+    p.audio().hear();
     for (let i = 1; i <= 40; i++) { p.audio().currentTime = i * 2; await p.advance(2000); }
     const { startups, clock } = p.context.AndroidBackgroundPlayer.report();
     assert.deepEqual([...startups], [1200]);
@@ -343,7 +354,7 @@ test('start time and clock samples are recorded separately', async () => {
 test('events of a replaced source do not affect the new connection', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     for (const type of ['pause', 'error', 'ended']) p.audio().fire(type);
     assert.equal(p.context.AndroidBackgroundPlayer.report().wantPlay, true);
     assert.equal(p.context.AndroidBackgroundPlayer.report().retries, 0);
@@ -352,33 +363,33 @@ test('events of a replaced source do not affect the new connection', async () =>
 test('a stream that recovers before the retry is not interrupted', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     while (!p.context.AndroidBackgroundPlayer.report().retries) await p.advance(500);
-    p.audio().fire('playing');
+    p.audio().hear();
     p.audio().currentTime = 5;
     await p.advance(3000);
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
 });
 
 test('the watchdog does not cancel a long retry delay', async () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     for (let i = 0; i < 4; i++) { p.audio().fail(); await p.advance(1000 * 2 ** i); }
-    const plays = p.audio().plays;
+    const plays = p.plays();
     p.audio().fail();
     await p.advance(15000);
-    assert.equal(p.audio().plays, plays + 1);
+    assert.equal(p.plays(), plays + 1);
     assert.equal(p.context.AndroidBackgroundPlayer.report().retries, 5);
 });
 
 test('a repeated Play command does not reconnect', () => {
     const p = page({ stored: '1' });
     p.click();
-    p.audio().fire('playing');
+    p.audio().hear();
     p.handlers.play();
     p.handlers.play();
-    assert.equal(p.audio().plays, 1);
+    assert.equal(p.plays(), 1);
 });
 
 test('station logo becomes the artwork and never outlives its frequency', async () => {
@@ -406,4 +417,80 @@ test('station logo becomes the artwork and never outlives its frequency', async 
     assert.match(artwork().src, /openradio/);
     p.click();
     assert.equal(p.audio().attached, false);
+});
+
+test('pausing before the new connection is audible keeps the previous player', () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().hear();
+    const [first] = p.elements;
+    for (let i = 0; i < 3; i++) { p.handlers.pause(); p.handlers.play(); }
+    p.handlers.pause();
+    assert.equal(p.live().length, 2);
+    assert.equal(p.live()[0], first);
+    assert.equal(p.live().every((item) => item.paused), true);
+    p.click();
+    p.click();
+    assert.deepEqual(p.live(), []);
+});
+
+test('a reconnect while playing continues until the new connection is audible', async () => {
+    const p = page({ stored: '1' });
+    p.lock(60000);
+    p.click();
+    p.audio().hear();
+    const first = p.audio();
+    first.buffered = { length: 1, end: () => first.currentTime + 15 };
+    await p.advance(2000);
+    assert.equal(first.paused, false);
+    p.audio().hear();
+    assert.deepEqual([first.paused, p.live().length], [true, 1]);
+});
+
+test('falls back to the unlocked element when a new one may not play', async () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().hear();
+    const [first] = p.elements;
+    p.handlers.pause();
+    p.rejectNew(Object.assign(new Error('x'), { name: 'NotAllowedError' }));
+    p.handlers.play();
+    await flush();
+    assert.deepEqual(p.live(), [first]);
+    assert.deepEqual([first.plays, first.paused], [2, false]);
+    assert.equal(p.calls.toasts.length, 0);
+});
+
+test('a call during a reconnect pauses both elements and is respected', async () => {
+    const p = page({ stored: '1' });
+    p.lock(60000);
+    p.click();
+    p.audio().hear();
+    const first = p.audio();
+    first.buffered = { length: 1, end: () => first.currentTime + 15 };
+    await p.advance(2000);
+    const second = p.audio();
+    assert.notEqual(second, first);
+    first.paused = true;
+    first.fire('pause');
+    assert.deepEqual([second.paused, p.context.AndroidBackgroundPlayer.report().wantPlay], [true, false]);
+    second.fire('playing');
+    assert.equal(p.live().length, 2, 'a late event does not undo the pause');
+    assert.equal(p.context.navigator.mediaSession.playbackState, 'paused');
+});
+
+test('the unlocked element survives an error after the fallback', async () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().hear();
+    const [first] = p.elements;
+    p.handlers.pause();
+    p.rejectNew(Object.assign(new Error('x'), { name: 'NotAllowedError' }));
+    p.handlers.play();
+    await flush();
+    first.fail();
+    await p.advance(1000);
+    await flush();
+    assert.deepEqual(p.live(), [first]);
+    assert.deepEqual([first.plays, first.paused], [3, false]);
 });
