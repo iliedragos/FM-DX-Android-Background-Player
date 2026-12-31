@@ -41,12 +41,13 @@ async function serve(t, options) {
         };
         res.type = (value) => res.set('Content-Type', value);
         res.send = (body) => res.end(body);
+        req.query = Object.fromEntries(new URL(req.url, 'http://host').searchParams);
         handler(req, res);
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     t.after(() => { server.closeAllConnections(); server.close(); });
-    const open = (headers = {}, method = 'GET') => new Promise((resolve, reject) => {
-        const req = http.request({ port: server.address().port, path: loaded.api.ROUTE, headers, method, agent: false }, (res) => {
+    const open = (headers = {}, method = 'GET', query = '') => new Promise((resolve, reject) => {
+        const req = http.request({ port: server.address().port, path: loaded.api.ROUTE + query, headers, method, agent: false }, (res) => {
             res.on('error', () => {});
             resolve({ req, res });
         });
@@ -122,6 +123,18 @@ test('limits listeners per address', async (t) => {
     assert.equal((await open(headers)).res.statusCode, 503);
     assert.equal((await open({ 'x-forwarded-for': '192.168.1.2, 203.0.113.9' })).res.statusCode, 503);
     assert.equal((await open({ 'x-forwarded-for': '203.0.113.10' })).res.statusCode, 200);
+});
+
+test('a replacement connection of the same page fits at the limit, once', async (t) => {
+    const { api, open } = await serve(t);
+    const headers = { 'x-forwarded-for': '203.0.113.9' };
+    const query = `?c=${'ab'.repeat(12)}`;
+    const status = async (from, value) => (await open(from, 'GET', value)).res.statusCode;
+    assert.equal(await status(headers, query), 200);
+    for (let i = 1; i < api.MAX_LISTENERS_PER_IP; i++) await open(headers);
+    assert.equal(await status(headers, `?c=${'cd'.repeat(12)}`), 503);
+    assert.equal(await status(headers, query), 200);
+    assert.equal(await status(headers, query), 503);
 });
 
 test('private 172.16.0.0/12 clients are local, neighbours are not', async (t) => {

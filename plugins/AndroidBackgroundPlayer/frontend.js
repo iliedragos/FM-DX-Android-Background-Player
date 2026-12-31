@@ -63,7 +63,12 @@
     let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
-    let audible = false;
+    // Elements that have been heard. The browser accepts them for playback again.
+    const heard = new WeakSet();
+    // The outgoing element still plays while a connection that lags behind is replaced.
+    let outgoingPlays = false;
+    // Lets the server recognise the short overlap between two connections of this page.
+    const CLIENT_ID = Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, '0')).join('');
     let lastClockSample = 0;
     const log = [];
     const startups = [];
@@ -289,6 +294,7 @@
     function releaseOutgoing() {
         const old = outgoing;
         outgoing = null;
+        outgoingPlays = false;
         discard(old);
     }
 
@@ -304,13 +310,22 @@
         const element = new Audio();
         element.preload = 'none';
         const on = (type, handler) => element.addEventListener(type, () => {
+            if (element === outgoing && type === 'pause' && outgoingPlays && !element.error) {
+                // A call or another player interrupted the only audible element.
+                outgoingPlays = false;
+                note('pause-outgoing');
+                pause();
+                return;
+            }
             if (element !== audio) return;
             note(type, type === 'error' ? { code: element.error?.code } : undefined);
             handler?.();
         });
         on('playing', () => {
+            // A late event must not undo a pause.
+            if (!wantPlay || element.paused) return;
+            heard.add(element);
             releaseOutgoing();
-            audible = true;
             if (connectedAt) {
                 startups.push(Math.round(performance.now() - connectedAt));
                 if (startups.length > MAX_LOG) startups.shift();
@@ -364,11 +379,11 @@
      */
     function connect() {
         clearRetry();
-        if (audible) {
+        if (audio && heard.has(audio)) {
             releaseOutgoing();
             outgoing = audio;
+            outgoingPlays = !audio.paused && !audio.error && !audio.ended;
         } else discard(audio);
-        audible = false;
         audio = createElement();
         play(audio);
     }
@@ -380,7 +395,7 @@
         progress = { time: -1, at: connectedAt };
         element.volume = pageVolume();
         // A new URL per connection guarantees the live signal instead of buffered audio.
-        element.src = `${STREAM_URL}?t=${Date.now()}`;
+        element.src = `${STREAM_URL}?c=${CLIENT_ID}&t=${Date.now()}`;
         Promise.resolve(element.play()).catch((error) => {
             if (current !== generation || !wantPlay) return;
             note('play-rejected', { name: error.name });
@@ -390,6 +405,7 @@
                 discard(audio);
                 audio = outgoing;
                 outgoing = null;
+                outgoingPlays = false;
                 play(audio);
                 return;
             }
@@ -421,6 +437,7 @@
     function pause() {
         if (!audio || !wantPlay) return;
         markPaused();
+        outgoingPlays = false;
         audio.pause();
         outgoing?.pause();
     }
@@ -430,7 +447,6 @@
         wantPlay = false;
         pausedAt = 0;
         published = null;
-        audible = false;
         clearRetry();
         releaseElements();
         setSessionHandlers(false);

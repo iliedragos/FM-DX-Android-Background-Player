@@ -72,7 +72,8 @@ Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `
 ## Server limits
 
 `GET /android-background-player/live.mp3` applies the FM-DX ban lists, refuses embedding from other sites, and allows
-50 listeners in total and 4 per public address. A client more than 16 seconds behind is disconnected. Embedding cannot be detected on plain
+50 listeners in total and 4 per public address. A page that reconnects may briefly hold two
+connections, which count as one. A client more than 16 seconds behind is disconnected. Embedding cannot be detected on plain
 HTTP behind a proxy that does not send `X-Forwarded-Host`. Like the
 FM-DX audio WebSocket, the stream needs no login, so any player that knows the address can open it.
 
