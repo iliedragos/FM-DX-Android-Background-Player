@@ -19,8 +19,10 @@ const TAG = '[Android Background Player]';
 const ROUTE = '/android-background-player/live.mp3';
 const MAX_LISTENERS = 50;
 const MAX_LISTENERS_PER_IP = 4;
-// About 16 s of audio at 128 kbps. A client that falls further behind is dropped.
-const MAX_BUFFERED_BYTES = 256 * 1024;
+// A client that falls further behind is dropped. The limit follows the configured bitrate.
+const MAX_BUFFERED_SECONDS = 16;
+const BITRATE_KBPS = Math.min(320, Math.max(32, Number.parseInt(serverConfig.audio?.audioBitrate, 10) || 128));
+const MAX_BUFFERED_BYTES = MAX_BUFFERED_SECONDS * BITRATE_KBPS * 1000 / 8;
 const MAX_SYNC_BYTES = 8 * 1024;
 const BAN_RECHECK_MS = 30 * 1000;
 // Network lookups may use a rate-limited service, so they are repeated less often.

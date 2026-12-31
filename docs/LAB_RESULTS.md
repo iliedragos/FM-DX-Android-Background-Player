@@ -1,8 +1,9 @@
-# Lab results, 0.1.1
+# Lab results, 0.1.2
 
 31 December 2026. Real FM-DX Webserver processes on Linux with a generated audio source and no tuner. Browser: headless
 desktop Chrome 159 with an Android user agent. **This is not a phone test.** It cannot confirm background playback,
-the lock screen, the Android media controls or audible quality.
+the lock screen, the Android media controls or audible quality. On a phone, Chrome has shown the media player with
+title and Pause (0.1.1, Galaxy S25); the remaining phone steps are open.
 
 | Check | FM-DX 1.4.2 native | FM-DX 1.4.2 + OPUS 1.6.9 | FM-DX 1.4.0 native |
 | --- | --- | --- | --- |

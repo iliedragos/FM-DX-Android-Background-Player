@@ -23,6 +23,10 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         addEventListener(type, handler) { this.handlers[type] = handler; },
         setAttribute(key, value) { this.attributes[key] = value; }
     });
+    const canvas = () => ({
+        getContext: () => ({ fillRect() {}, drawImage(image, x, y, w, h) { calls.drawn = [x, y, w, h].map(Math.round); calls.tainted = image.remote; } }),
+        toDataURL() { if (calls.tainted) throw new Error('tainted'); return 'data:image/png;base64,LOGO'; }
+    });
     class FakeAudio {
         constructor() {
             Object.assign(this, { paused: true, ended: false, error: null, currentTime: 0, volume: 1, events: {}, plays: 0, reject: null });
@@ -39,6 +43,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         pause() { this.paused = true; }
         removeAttribute() { this.src = ''; }
         load() {}
+        remove() { this.attached = false; }
     }
     FakeAudio.next = null;
     const slider = { value: '0.4' };
@@ -55,7 +60,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
             querySelector: () => (playbutton ? {} : null), querySelectorAll: () => [icon],
             getElementById: (id) => (id === 'volumeSlider' ? slider : buttons[id] || null),
             addEventListener: (type, handler) => { listeners[type] = handler; },
-            createElement: element, body: { appendChild: (node) => { buttons[node.id] = node; } }
+            createElement: (tag) => (tag === 'canvas' ? canvas() : element()), body: { appendChild: (node) => { node.attached = true; buttons[node.id] = node; } }
         },
         fetch: async () => ({ ok: status === 200, status }),
         addEventListener: (type, handler) => { listeners[`window:${type}`] = handler; },
@@ -93,6 +98,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     };
     return {
         context, calls, handlers, elements, icon, slider, listeners, advance, click, timers,
+        setLogo: (logo) => { buttons['station-logo-phone'] = { complete: true, naturalWidth: 200, naturalHeight: 100, getAttribute: () => logo.frequency, ...logo }; },
         hasButton: () => Boolean(buttons['android-background-player-toggle']),
         toggle: () => buttons['android-background-player-toggle'].handlers.click(),
         stream: () => vm.runInContext('Stream', context),
@@ -123,6 +129,7 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
     assert.deepEqual([p.calls.contextClosed, p.calls.wakeReleased], [1, 1]);
     assert.equal(p.elements.length, 1);
     assert.equal(p.audio().plays, 1);
+    assert.equal(p.audio().attached, true);
     assert.equal(p.audio().volume, 0.4);
     assert.equal(p.stored(), '1');
     p.toggle();
@@ -348,4 +355,31 @@ test('a repeated Play command does not reconnect', () => {
     p.handlers.play();
     p.handlers.play();
     assert.equal(p.audio().plays, 1);
+});
+
+test('station logo becomes the artwork and never outlives its frequency', async () => {
+    const p = page({ stored: '1' });
+    const artwork = () => p.context.navigator.mediaSession.metadata.artwork[0];
+    const next = async () => { p.audio().currentTime++; await p.advance(2000); };
+    p.context.parsedData = { freq: '91.600', ps: '' };
+    p.click();
+    assert.match(artwork().src, /openradio/);
+    p.setLogo({ src: 'http://host/logos/E190.svg', frequency: '91.6' });
+    await next();
+    assert.equal(artwork().src, 'data:image/png;base64,LOGO');
+    assert.deepEqual(p.calls.drawn, [26, 141, 461, 230]);
+    p.context.parsedData = { freq: '100.100', ps: '' };
+    await next();
+    assert.match(artwork().src, /openradio/);
+    p.setLogo({ src: 'http://host/logos/E190.svg', frequency: '100.1' });
+    await next();
+    assert.match(artwork().src, /openradio/, 'the old image is not reused right after retuning');
+    p.setLogo({ src: 'https://logos.example/A.png', frequency: '100.1', remote: true });
+    await next();
+    assert.equal(artwork().src, 'https://logos.example/A.png');
+    p.setLogo({ src: 'http://host/logos/default-logo.png', frequency: '100.1' });
+    await next();
+    assert.match(artwork().src, /openradio/);
+    p.click();
+    assert.equal(p.audio().attached, false);
 });

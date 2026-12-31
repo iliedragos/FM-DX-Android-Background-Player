@@ -9,7 +9,7 @@ const path = require('node:path');
 const PLUGIN = path.resolve(__dirname, '../plugins/AndroidBackgroundPlayer/frontend_server.js');
 const FRAME = Buffer.concat([Buffer.from([0xff, 0xfb, 0x94, 0x00]), Buffer.alloc(380, 1)]);
 
-function load({ helpers = {}, banlist = [], server } = {}) {
+function load({ helpers = {}, banlist = [], server, bitrate } = {}) {
     const native = server === undefined ? { FallbackClients: { mp3: new Set() }, FallbackProvider: { mp3: {} } } : server;
     const routes = {};
     const errors = [];
@@ -17,7 +17,7 @@ function load({ helpers = {}, banlist = [], server } = {}) {
         '../../server/stream/3las.server': { waitUntilReady: Promise.resolve(), Server: native },
         '../../server/endpoints': { get: (route, handler) => { routes[route] = handler; } },
         '../../server/helpers': helpers,
-        '../../server/server_config': { serverConfig: { webserver: { banlist } } },
+        '../../server/server_config': { serverConfig: { webserver: { banlist }, audio: { audioBitrate: bitrate } } },
         '../../server/console': { logInfo() {}, logError: (message) => errors.push(message) }
     };
     const original = Module._load;
@@ -181,6 +181,11 @@ test('drops a slow client without affecting another listener', async (t) => {
     }
     await until(() => native.FallbackClients.mp3.size === 1);
     await until(() => received === sent);
+});
+
+test('the slow client limit follows the bitrate', () => {
+    assert.equal(load().api.MAX_BUFFERED_BYTES, 256000);
+    assert.equal(load({ bitrate: '320k' }).api.MAX_BUFFERED_BYTES, 640000);
 });
 
 test('stays inactive on an unsupported core', async () => {

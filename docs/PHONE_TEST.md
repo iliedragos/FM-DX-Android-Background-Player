@@ -1,6 +1,6 @@
 # Phone test
 
-Open the receiver with `?abpDebug=1`. Repeat in Chrome and Samsung Internet, first without and then with the OPUS plugin.
+Open the receiver with `?abpDebug=1`. In Samsung Internet, first enable **Useful features > Background play**. Repeat in Chrome and Samsung Internet, first without and then with the OPUS plugin.
 
 | # | Step | Pass when |
 | --- | --- | --- |

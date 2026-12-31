@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.1';
+    const VERSION = '0.1.2';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -24,6 +24,11 @@
     const MAX_FIRST_RETRIES = 2;
     const MAX_TEXT = 120;
     const MAX_LOG = 300;
+    // Artwork size that Chrome for Android asks for.
+    const ARTWORK_SIZE = 512;
+    // After retuning, the page may still show the previous logo while the new one loads.
+    const STALE_LOGO_MS = 10000;
+    const ARTWORK_BACKGROUND = '#15191c';
     const CLOCK_SAMPLE_MS = 30000;
     const MAX_CLOCK_SAMPLES = 240;
 
@@ -47,8 +52,9 @@
     let pausedAt = 0;
     let progress = { time: -1, at: 0 };
     let lastLeadRestart = 0;
-    let station = { key: '', ps: '', candidate: '' };
+    let station = { key: '', ps: '', candidate: '', oldLogo: '', since: 0 };
     let published = '';
+    let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
     let lastClockSample = 0;
     const log = [];
@@ -140,12 +146,52 @@
         if ('mediaSession' in navigator) navigator.mediaSession.playbackState = state;
     }
 
+    /** The image shown by the Station Logo plugin, once it is loaded and belongs to this frequency. */
+    function stationLogo(key) {
+        for (const id of ['station-logo-phone', 'station-logo']) {
+            const image = document.getElementById(id);
+            // The plugin starts with a 1x1 placeholder and has a generic image for unknown stations.
+            if (!image?.complete || image.naturalWidth <= 1 || /\/default-logo\./.test(image.src)) continue;
+            const frequency = Number(image.getAttribute('data-frequency'));
+            if (frequency && key && frequency.toFixed(2) !== key) continue;
+            if (image.src === station.oldLogo && performance.now() - station.since < STALE_LOGO_MS) continue;
+            return image;
+        }
+        return null;
+    }
+
+    /** Fits the logo in a square PNG, because Android crops wide images and may not draw SVG. */
+    function logoArtwork(image) {
+        if (artworkCache.source === image.src) return artworkCache.artwork;
+        let artwork;
+        try {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = ARTWORK_SIZE;
+            const context = canvas.getContext('2d');
+            const scale = ARTWORK_SIZE * 0.9 / Math.max(image.naturalWidth, image.naturalHeight);
+            const width = image.naturalWidth * scale;
+            const height = image.naturalHeight * scale;
+            context.fillStyle = ARTWORK_BACKGROUND;
+            context.fillRect(0, 0, ARTWORK_SIZE, ARTWORK_SIZE);
+            context.drawImage(image, (ARTWORK_SIZE - width) / 2, (ARTWORK_SIZE - height) / 2, width, height);
+            artwork = { src: canvas.toDataURL('image/png'), sizes: `${ARTWORK_SIZE}x${ARTWORK_SIZE}`, type: 'image/png' };
+        } catch (_) {
+            // Logos from another server cannot be read back; the browser loads those by address.
+            artwork = { src: image.src };
+        }
+        artworkCache = { source: image.src, artwork };
+        return artwork;
+    }
+
     function publishMetadata() {
         if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
         const data = window.parsedData || {};
         const frequency = Number(data.freq);
         const key = Number.isFinite(frequency) && frequency > 0 ? frequency.toFixed(2) : '';
-        if (key !== station.key) station = { key, ps: '', candidate: '' };
+        if (key !== station.key) {
+            const oldLogo = station.key ? artworkCache.source : '';
+            station = { key, ps: '', candidate: '', oldLogo, since: performance.now() };
+        }
 
         // A PS is used only after two identical readings, which filters scrolling and partial text.
         const raw = String(data.ps ?? '');
@@ -157,10 +203,12 @@
         const title = cleanText(data.txInfo?.tx) || station.ps || (label ? `FM-DX · ${label}` : 'FM-DX');
         const text = cleanText(`${data.rt0 ?? ''} ${data.rt1 ?? ''}`);
         const metadata = { title, artist: text || label, album: cleanText(document.title) };
-        const next = JSON.stringify(metadata);
+        const logo = stationLogo(key);
+        const next = JSON.stringify([metadata, logo?.src]);
         if (next === published) return;
         published = next;
-        metadata.artwork = [{ src: new URL('images/openradio_logo_neutral.png', document.baseURI).href, type: 'image/png' }];
+        metadata.artwork = [logo ? logoArtwork(logo) :
+            { src: new URL('images/openradio_logo_neutral.png', document.baseURI).href, type: 'image/png' }];
         try {
             navigator.mediaSession.metadata = new MediaMetadata(metadata);
         } catch (error) {
@@ -195,6 +243,7 @@
         old.pause();
         old.removeAttribute('src');
         old.load();
+        old.remove();
     }
 
     function ensureElement() {
@@ -240,6 +289,9 @@
         // The state check drops events that belong to a source replaced in the meantime.
         on('ended', () => { if (element.ended) scheduleRetry(); });
         on('error', () => { if (element.error) scheduleRetry(); });
+        // Kept in the page, because some browsers track only attached media elements.
+        element.hidden = true;
+        document.body.appendChild(element);
         audio = element;
         return element;
     }
@@ -418,7 +470,7 @@
         const button = document.createElement('button');
         button.id = id;
         button.type = 'button';
-        button.style.cssText = `position:fixed;left:12px;bottom:${bottom}px;z-index:10;width:auto;height:36px;` +
+        button.style.cssText = `position:fixed;right:12px;bottom:${bottom}px;z-index:10;width:auto;height:36px;` +
             'padding:0 14px;border-radius:18px;font-size:13px;';
         button.addEventListener('click', handler);
         document.body.appendChild(button);
