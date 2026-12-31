@@ -6,6 +6,7 @@ All versions so far are test builds.
 
 - The station name and logo appear as soon as playback starts, instead of the frequency for the first seconds.
 - Station details are collected from page load, also while background mode is off.
+- After retuning, the name of the previous station is never shown.
 
 ## 0.1.4 - 2026-12-31
 

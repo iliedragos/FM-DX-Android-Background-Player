@@ -59,7 +59,9 @@
     let pausedAt = 0;
     let progress = { time: -1, at: 0 };
     let lastLeadRestart = 0;
-    let station = { key: '', fields: {}, oldName: '', oldLogo: '', since: 0 };
+    let station = { key: '', fields: {}, oldLogo: '', since: 0 };
+    // The last accepted transmitter and the frequency it belongs to.
+    let transmitter = { id: '', key: '' };
     let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
@@ -218,28 +220,32 @@
         const key = Number.isFinite(frequency) && frequency > 0 ? frequency.toFixed(2) : '';
         if (key !== station.key) {
             const oldLogo = station.key ? artworkCache.source : '';
-            station = { key, fields: {}, oldName: station.name || '', oldLogo, since: now };
+            station = { key, fields: {}, oldLogo, since: now };
         }
-        // After retuning, the server still sends the previous station name for a moment.
-        const name = cleanText(data.txInfo?.tx);
-        const nameReady = Boolean(name) && name !== station.oldName;
-        if (nameReady) station.name = name;
+        // After retuning, the server repeats the previous transmitter until it finds another one.
+        const id = String(data.txInfo?.id || data.txInfo?.tx || '');
+        const current = Boolean(key && id) && (id !== transmitter.id || key === transmitter.key);
+        if (current) transmitter = { id, key };
+        const name = current ? cleanText(data.txInfo.tx) : '';
         const rawPs = String(data.ps ?? '');
         const ps = rawPs.includes('?') ? '' : cleanText(rawPs.replace(/_/g, ' '));
         // RadioText has two buffers that hold separate messages; the flag names the one on air.
         const texts = [cleanText(data.rt0), cleanText(data.rt1)];
         const text = Number(data.rt_flag) === 1 ? texts[1] || texts[0] : texts[0] || texts[1];
         const logo = stationLogo(key);
-        const title = settle('title', name || ps, now, nameReady);
+        // Without a confirmed frequency, a logo may belong to a station passed while retuning.
+        const logoReady = Boolean(logo) && (!station.oldLogo || Number(logo.getAttribute('data-frequency')).toFixed(2) === key);
+        const title = settle('title', name || ps, now, Boolean(name));
         const artist = settle('artist', text, now);
-        const logoSource = settle('logo', logo?.src ?? '', now, Boolean(logo));
+        const logoSource = settle('logo', logo?.src ?? '', now, logoReady);
         if (logo && logo.src === logoSource) logoArtwork(logo);
 
         const label = key ? `${key} MHz` : '';
         return {
             now,
             key,
-            named: nameReady,
+            named: Boolean(name),
+            hasLogo: Boolean(logoSource),
             complete: [title, artist, logoSource].every((value) => value !== undefined),
             title: title || (label ? `FM-DX · ${label}` : 'FM-DX'),
             artist: artist || label,
@@ -254,17 +260,18 @@
      */
     function publishMetadata(info) {
         if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
-        const { now, key, named, title, artist, artwork } = info;
+        const { now, key, named, hasLogo, title, artist, artwork } = info;
         const complete = info.complete || now - station.since >= INCOMPLETE_MS;
         if (published && published.key === key) {
-            const nameArrived = named && !published.named;
-            if (!nameArrived && (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS))) return;
+            // A name from the database and the first logo are worth an immediate update.
+            const urgent = (named && title !== published.title) || (hasLogo && !published.hasLogo);
+            if (!urgent && (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS))) return;
             if (published.title === title && published.artist === artist && published.artwork === artwork.src) {
                 published.complete = true;
                 return;
             }
         }
-        published = { key, named, title, artist, artwork: artwork.src, complete, at: now };
+        published = { key, hasLogo, title, artist, artwork: artwork.src, complete, at: now };
         try {
             navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: RECEIVER_NAME, artwork: [artwork] });
             note('metadata');
@@ -529,13 +536,17 @@
         button.style.opacity = enabled ? '1' : '0.65';
     }
 
+    function removeSwitch() {
+        clearInterval(ticker);
+        document.getElementById(BUTTON_ID)?.remove();
+    }
+
     /** Returns control to the original player. The saved choice is kept for the next visit. */
     function disableForSession() {
         note('disabled');
         stop();
         enabled = false;
-        clearInterval(ticker);
-        document.getElementById(BUTTON_ID)?.remove();
+        removeSwitch();
         toast('warning', 'Not available on this server. Tap Play for standard audio.');
     }
 
@@ -546,7 +557,7 @@
             // 503 means that the listener limit is reached, not that the route is missing.
             if (response.ok || response.status === 503) return;
             if (enabled) disableForSession();
-            else document.getElementById(BUTTON_ID)?.remove();
+            else removeSwitch();
         } catch (error) {
             note('server-check', { name: error.name });
         }
