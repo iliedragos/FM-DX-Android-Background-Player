@@ -24,8 +24,8 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         setAttribute(key, value) { this.attributes[key] = value; }
     });
     const canvas = () => ({
-        getContext: () => ({ fillRect() {}, drawImage(image, x, y, w, h) { calls.drawn = [x, y, w, h].map(Math.round); calls.tainted = image.remote; } }),
-        toDataURL() { if (calls.tainted) throw new Error('tainted'); return 'data:image/png;base64,LOGO'; }
+        getContext: () => ({ fillRect() {}, drawImage(image, x, y, w, h) { calls.drawnSource = image.src; calls.drawn = [x, y, w, h].map(Math.round); calls.tainted = image.remote; } }),
+        toDataURL() { if (!calls.drawn) return 'data:blank'; if (calls.tainted) throw new Error('tainted'); return 'data:image/png;base64,LOGO'; }
     });
     class FakeAudio {
         constructor() {
@@ -333,6 +333,10 @@ test('a missing server part returns control to the original player', async () =>
     assert.equal(p.click(), false);
     assert.equal(p.calls.started, 1);
     assert.equal(p.stored(), '1');
+    assert.equal(p.timers.size, 0);
+    const off = page({ status: 404 });
+    await flush();
+    assert.deepEqual([off.hasButton(), off.timers.size], [false, 0]);
     const full = page({ stored: '1', status: 503 });
     await flush();
     assert.equal(full.click(), true);
@@ -493,4 +497,82 @@ test('the unlocked element survives an error after the fallback', async () => {
     await flush();
     assert.deepEqual(p.live(), [first]);
     assert.deepEqual([first.plays, first.paused], [3, false]);
+});
+
+test('station name and logo are shown from the first moment', async () => {
+    const p = page();
+    p.context.parsedData = { freq: '91.600', ps: 'PLAY', rt0: 'Part', rt1: '', txInfo: { tx: 'Play Radio' } };
+    p.setLogo({ src: 'http://host/logos/E190.png', frequency: '91.6' });
+    p.standardPlay();
+    p.toggle();
+    const { title, artist, artwork } = p.context.navigator.mediaSession.metadata;
+    assert.deepEqual([title, artist, artwork[0].src], ['Play Radio', '91.60 MHz', 'data:image/png;base64,LOGO']);
+    assert.equal(p.calls.drawnSource, 'http://host/logos/E190.png');
+});
+
+const station = (freq, id, tx, ps = '') => ({ freq, ps, rt0: '', rt1: '', txInfo: { id, tx } });
+const shown = (p) => p.context.navigator.mediaSession.metadata;
+const listen = async (p, ms) => { for (let t = 0; t < ms; t += 2000) { p.audio().currentTime++; await p.advance(2000); } };
+
+test('after retuning, the old name never appears and the new one appears without delay', async () => {
+    const p = page({ stored: '1' });
+    const tune = async (data, ms = 2000) => { p.context.parsedData = data; await listen(p, ms); return shown(p).title; };
+    p.context.parsedData = station('91.600', 1, 'Play Radio');
+    p.click();
+    assert.equal(shown(p).title, 'Play Radio');
+    await listen(p, 10000);
+    assert.equal(await tune(station('100.100', 1, 'Play Radio'), 30000), 'FM-DX · 100.10 MHz');
+    assert.equal(await tune(station('100.100', 2, 'Other Radio')), 'Other Radio');
+    assert.equal(await tune(station('100.100', 3, 'Better Match')), 'Better Match', 'a corrected name is not delayed');
+    // Fast retuning: the transmitter is still the one from two stations ago.
+    assert.equal(await tune(station('88.000', 3, 'Better Match')), 'FM-DX · 88.00 MHz');
+    assert.equal(await tune(station('89.000', 3, 'Better Match')), 'FM-DX · 89.00 MHz');
+    // Back on its own frequency, also after a moment without a valid frequency.
+    assert.equal(await tune(station('100.100', 3, 'Better Match')), 'Better Match');
+    await tune(station('', 3, 'Better Match'));
+    assert.equal(await tune(station('100.100', 3, 'Better Match')), 'Better Match');
+    // The same network on another frequency has another transmitter.
+    assert.equal(await tune(station('95.000', 4, 'Better Match')), 'Better Match');
+});
+
+test('a logo that loads late appears at once, an unconfirmed one waits', async () => {
+    const p = page({ stored: '1' });
+    p.context.parsedData = station('91.600', 1, 'Play Radio');
+    await p.advance(8000);
+    p.click();
+    assert.match(shown(p).artwork[0].src, /openradio/);
+    p.setLogo({ src: 'http://host/logos/A.png', frequency: '91.6' });
+    await listen(p, 2000);
+    assert.equal(p.calls.drawnSource, 'http://host/logos/A.png');
+    assert.match(shown(p).artwork[0].src, /LOGO/);
+    p.context.parsedData = station('100.100', 2, 'Other Radio');
+    p.setLogo({ src: 'http://host/logos/passed.png', frequency: null });
+    await listen(p, 4000);
+    assert.match(shown(p).artwork[0].src, /openradio/);
+    p.setLogo({ src: 'http://host/logos/B.png', frequency: null });
+    await listen(p, 8000);
+    assert.equal(p.calls.drawnSource, 'http://host/logos/B.png');
+    assert.match(shown(p).artwork[0].src, /LOGO/);
+});
+
+test('a name equal to the shown PS does not cause an early update', async () => {
+    const p = page({ stored: '1' });
+    p.context.parsedData = station('91.600', '', '', 'PLAY');
+    await p.advance(8000);
+    p.click();
+    const first = shown(p);
+    p.context.parsedData = { ...station('91.600', 1, 'PLAY', 'PLAY'), rt0: 'New text' };
+    await listen(p, 10000);
+    assert.equal(shown(p), first);
+    await listen(p, 14000);
+    assert.equal(shown(p).artist, 'New text');
+});
+
+test('details are collected while the mode is off', async () => {
+    const p = page();
+    p.context.parsedData = { freq: '91.600', ps: '', rt0: 'Full text', rt1: '', txInfo: { tx: 'Play Radio' } };
+    await p.advance(8000);
+    p.standardPlay();
+    p.toggle();
+    assert.equal(p.context.navigator.mediaSession.metadata.artist, 'Full text');
 });

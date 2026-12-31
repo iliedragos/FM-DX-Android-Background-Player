@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.4';
+    const VERSION = '0.1.5';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -60,6 +60,8 @@
     let progress = { time: -1, at: 0 };
     let lastLeadRestart = 0;
     let station = { key: '', fields: {}, oldLogo: '', since: 0 };
+    // The last accepted transmitter and the frequency it belongs to.
+    let transmitter = { id: '', key: '' };
     let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
@@ -196,18 +198,21 @@
         return artwork;
     }
 
-    /** Returns the last value that stayed unchanged long enough, or undefined before that. */
-    function settle(name, value, now) {
+    /**
+     * Returns the last value that stayed unchanged long enough, or undefined before that.
+     * Values that always arrive complete are accepted at once.
+     */
+    function settle(name, value, now, complete = false) {
         const field = station.fields[name] ??= { value, at: now };
         if (field.value !== value) {
             field.value = value;
             field.at = now;
         }
-        if (now - field.at >= SETTLE_MS) field.settled = value;
+        if (complete || now - field.at >= SETTLE_MS) field.settled = value;
         return field.settled;
     }
 
-    /** Collects what the page knows about the station; runs also before playback starts. */
+    /** Collects what the page knows about the station. Runs from page load, so that Play finds it ready. */
     function observeStation() {
         const now = performance.now();
         const data = window.parsedData || {};
@@ -217,21 +222,30 @@
             const oldLogo = station.key ? artworkCache.source : '';
             station = { key, fields: {}, oldLogo, since: now };
         }
+        // After retuning, the server repeats the previous transmitter until it finds another one.
+        const id = String(data.txInfo?.id || data.txInfo?.tx || '');
+        const current = Boolean(key && id) && (id !== transmitter.id || key === transmitter.key);
+        if (current) transmitter = { id, key };
+        const name = current ? cleanText(data.txInfo.tx) : '';
         const rawPs = String(data.ps ?? '');
         const ps = rawPs.includes('?') ? '' : cleanText(rawPs.replace(/_/g, ' '));
         // RadioText has two buffers that hold separate messages; the flag names the one on air.
         const texts = [cleanText(data.rt0), cleanText(data.rt1)];
         const text = Number(data.rt_flag) === 1 ? texts[1] || texts[0] : texts[0] || texts[1];
         const logo = stationLogo(key);
-        const title = settle('title', cleanText(data.txInfo?.tx) || ps, now);
+        // Without a confirmed frequency, a logo may belong to a station passed while retuning.
+        const logoReady = Boolean(logo) && (!station.oldLogo || Number(logo.getAttribute('data-frequency')).toFixed(2) === key);
+        const title = settle('title', name || ps, now, Boolean(name));
         const artist = settle('artist', text, now);
-        const logoSource = settle('logo', logo?.src ?? '', now);
+        const logoSource = settle('logo', logo?.src ?? '', now, logoReady);
         if (logo && logo.src === logoSource) logoArtwork(logo);
 
         const label = key ? `${key} MHz` : '';
         return {
             now,
             key,
+            named: Boolean(name),
+            hasLogo: Boolean(logoSource),
             complete: [title, artist, logoSource].every((value) => value !== undefined),
             title: title || (label ? `FM-DX · ${label}` : 'FM-DX'),
             artist: artist || label,
@@ -246,16 +260,18 @@
      */
     function publishMetadata(info) {
         if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
-        const { now, key, title, artist, artwork } = info;
+        const { now, key, named, hasLogo, title, artist, artwork } = info;
         const complete = info.complete || now - station.since >= INCOMPLETE_MS;
         if (published && published.key === key) {
-            if (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS)) return;
+            // A name from the database and the first logo are worth an immediate update.
+            const urgent = (named && title !== published.title) || (hasLogo && !published.hasLogo);
+            if (!urgent && (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS))) return;
             if (published.title === title && published.artist === artist && published.artwork === artwork.src) {
                 published.complete = true;
                 return;
             }
         }
-        published = { key, title, artist, artwork: artwork.src, complete, at: now };
+        published = { key, hasLogo, title, artist, artwork: artwork.src, complete, at: now };
         try {
             navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: RECEIVER_NAME, artwork: [artwork] });
             note('metadata');
@@ -512,11 +528,6 @@
 
     // ---- mode switch ----
 
-    function setTicker(active) {
-        clearInterval(ticker);
-        ticker = active ? setInterval(tick, TICK_MS) : null;
-    }
-
     function updateButton() {
         const button = document.getElementById(BUTTON_ID);
         if (!button) return;
@@ -525,13 +536,17 @@
         button.style.opacity = enabled ? '1' : '0.65';
     }
 
+    function removeSwitch() {
+        clearInterval(ticker);
+        document.getElementById(BUTTON_ID)?.remove();
+    }
+
     /** Returns control to the original player. The saved choice is kept for the next visit. */
     function disableForSession() {
         note('disabled');
         stop();
         enabled = false;
-        setTicker(false);
-        document.getElementById(BUTTON_ID)?.remove();
+        removeSwitch();
         toast('warning', 'Not available on this server. Tap Play for standard audio.');
     }
 
@@ -542,7 +557,7 @@
             // 503 means that the listener limit is reached, not that the route is missing.
             if (response.ok || response.status === 503) return;
             if (enabled) disableForSession();
-            else document.getElementById(BUTTON_ID)?.remove();
+            else removeSwitch();
         } catch (error) {
             note('server-check', { name: error.name });
         }
@@ -553,13 +568,11 @@
         note('mode', { enabled: value });
         if (value) {
             enabled = true;
-            setTicker(true);
             if (stopStandardPlayer()) start();
         } else {
             const wasPlaying = wantPlay;
             stop();
             enabled = false;
-            setTicker(false);
             if (wasPlaying) startStandardPlayer();
         }
         try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0'); } catch (_) { /* storage unavailable */ }
@@ -583,7 +596,7 @@
         addButton(BUTTON_ID, 80, () => setEnabled(!enabled));
         if (debug) addButton(`${BUTTON_ID}-log`, 124, saveReport).textContent = 'Save log';
         updateButton();
-        setTicker(enabled);
+        ticker = setInterval(tick, TICK_MS);
         checkServer();
     }
 
