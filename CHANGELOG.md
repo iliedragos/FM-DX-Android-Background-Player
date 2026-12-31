@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 - 2026-12-31
+
+- FM-DX Webserver 1.3.9 and older no longer stops when the plugin is enabled. The plugin stays inactive there.
+- Listeners are no longer refused while the FM-DX ban list service (fmdx.org) does not answer.
+- Level meters and analysers of other plugins fall to zero in background mode, instead of freezing on the last reading.
+- Browsers block other sites from playing the stream on plain HTTP too.
+- IPv6: the listener limit counts networks (/64) instead of single addresses, and local addresses are recognised.
+- The page is recognised as its own site behind a proxy that forwards the host name with the default port.
+- A temporary proxy error while the page loads no longer removes the Background switch.
+
 ## 1.0.0 - 2026-12-31
 
 First stable release.

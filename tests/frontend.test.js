@@ -75,9 +75,10 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     context.window = context;
     vm.createContext(context);
     vm.runInContext(`let Stream = null, shouldReconnect = true;
-        function createStream() { calls.created++; Stream = { Start() { calls.started++; }, Fallback: { Audio: { state: 'running', close() { calls.contextClosed++; } } },
+        function createStream() { calls.created++; Stream = { Start() { calls.started++; }, Fallback: { Audio: { state: 'running', close() { this.state = 'closed'; calls.contextClosed++; } } },
             WakeLock: { LockElement: { release() { calls.wakeReleased++; } } } }; }
-        function destroyStream() { calls.destroyed++; Stream = null; }`, context);
+        function destroyStream() { calls.destroyed++; Stream = null; }
+        function currentContextState() { return Stream?.Fallback.Audio.state; }`, context);
     vm.runInContext(SOURCE, context);
     const advance = async (ms) => {
         const end = now + ms;
@@ -126,12 +127,13 @@ test('leaves the standard player alone while the mode is off', () => {
     assert.equal(p.elements.length, 0);
 });
 
-test('switching while playing stops 3LAS, frees its resources and starts one element', () => {
+test('switching while playing stops 3LAS, frees its resources and starts one element', async () => {
     const p = page();
     p.standardPlay();
     p.toggle();
     assert.equal(p.stream(), null);
-    assert.deepEqual([p.calls.contextClosed, p.calls.wakeReleased], [1, 1]);
+    // The silent context stays open for a moment, so that meters of other plugins fall to zero.
+    assert.deepEqual([p.calls.contextClosed, p.calls.wakeReleased], [0, 1]);
     assert.equal(p.elements.length, 1);
     assert.equal(p.plays(), 1);
     assert.equal(p.audio().attached, true);
@@ -142,6 +144,9 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
     assert.notEqual(p.stream(), null);
     assert.equal(p.calls.started, 1);
     assert.equal(p.stored(), '0');
+    await p.advance(5000);
+    assert.equal(p.calls.contextClosed, 1, 'only the replaced context is closed');
+    assert.equal(p.context.currentContextState(), 'running');
 });
 
 test('page button toggles playback and never reaches the core handler', () => {
@@ -337,9 +342,11 @@ test('a missing server part returns control to the original player', async () =>
     const off = page({ status: 404 });
     await flush();
     assert.deepEqual([off.hasButton(), off.timers.size], [false, 0]);
-    const full = page({ stored: '1', status: 503 });
-    await flush();
-    assert.equal(full.click(), true);
+    for (const status of [502, 503]) {
+        const temporary = page({ stored: '1', status });
+        await flush();
+        assert.equal(temporary.click(), true);
+    }
 });
 
 test('start time and clock samples are recorded separately', async () => {
@@ -575,4 +582,13 @@ test('details are collected while the mode is off', async () => {
     p.standardPlay();
     p.toggle();
     assert.equal(p.context.navigator.mediaSession.metadata.artist, 'Full text');
+});
+
+test('all files carry the same version', () => {
+    const root = path.resolve(__dirname, '..');
+    const { version } = require(path.join(root, 'package.json'));
+    assert.equal(page().context.AndroidBackgroundPlayer.version, version);
+    assert.equal(require(path.join(root, 'plugins/AndroidBackgroundPlayer.js')).pluginConfig.version, version);
+    assert.equal(require(path.join(root, 'VERIFICATION.json')).version, version);
+    assert.ok(fs.readFileSync(path.join(root, 'README.md'), 'utf8').includes(`Version **${version}**`));
 });

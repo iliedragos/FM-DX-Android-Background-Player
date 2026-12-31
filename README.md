@@ -2,8 +2,8 @@
 
 FM-DX Webserver plugin that adds Android media player controls and keeps audio playing in the background.
 
-Version **1.0.0**. Works in Chrome and Samsung Internet on Android, with the native FM-DX audio engine and with the OPUS
-plugin. See the [changelog](CHANGELOG.md).
+Version **1.0.1**. Works in Chrome and Samsung Internet on Android, with the native FM-DX audio engine and with the OPUS
+plugin. Requires FM-DX Webserver 1.3.10 or newer. See the [changelog](CHANGELOG.md).
 
 ## How it works
 
@@ -72,9 +72,9 @@ Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `
 ## Server limits
 
 `GET /android-background-player/live.mp3` applies the FM-DX ban lists, refuses embedding from other sites, and allows
-50 listeners in total and 4 per public address. A page that reconnects may briefly hold two
-connections, which count as one. A client more than 16 seconds behind is disconnected. Embedding cannot be detected on plain
-HTTP behind a proxy that does not send `X-Forwarded-Host`. Like the
+50 listeners in total and 4 per public address (per /64 network for IPv6). A page that reconnects may briefly hold two
+connections, which count as one. A client more than 16 seconds behind is disconnected. On plain
+HTTP behind a proxy that does not send `X-Forwarded-Host`, the visitor's browser does the blocking. Like the
 FM-DX audio WebSocket, the stream needs no login, so any player that knows the address can open it.
 
 ## Development
