@@ -9,6 +9,8 @@
 - IPv6: the listener limit counts networks (/64) instead of single addresses, and local addresses are recognised.
 - The page is recognised as its own site behind a proxy that forwards the host name with the default port.
 - A temporary proxy error while the page loads no longer removes the Background switch.
+- IPv6 addresses are recognised in every spelling, for bans, limits and local addresses.
+- Requests that wait for the ban list check count towards the listener limits.
 
 ## 1.0.0 - 2026-12-31
 

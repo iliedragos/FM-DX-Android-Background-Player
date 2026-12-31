@@ -559,9 +559,8 @@
         try {
             const response = await fetch(STREAM_URL, { method: 'HEAD', cache: 'no-store' });
             note('server-check', { status: response.status });
-            // 503 means that the listener limit is reached, and other server errors come from a proxy
-            // while FM-DX restarts. Neither means that the route is missing.
-            if (response.ok || response.status >= 500) return;
+            // Other errors are temporary: the listener limit, a rate limit, or a proxy while FM-DX restarts.
+            if (response.status !== 403 && response.status !== 404) return;
             if (enabled) disableForSession();
             else removeSwitch();
         } catch (error) {

@@ -64,7 +64,7 @@ async function serve(t, options) {
         req.on('error', reject);
         req.end();
     });
-    return { ...loaded, open };
+    return { ...loaded, open, port: server.address().port };
 }
 const until = async (check) => {
     for (let i = 0; i < 200; i++) { if (check()) return; await new Promise((r) => setTimeout(r, 10)); }
@@ -167,6 +167,8 @@ test('IPv6 listeners are limited per /64 network, local addresses are not', asyn
     for (let i = 0; i <= api.MAX_LISTENERS_PER_IP; i++) {
         assert.equal(await status(`fd12:3456::${i}`), 200);
         assert.equal(await status(`fe80::${i}%eth0`), 200);
+        assert.equal(await status('0:0:0:0:0:0:0:1'), 200);
+        assert.equal(await status('FE80:0:0:0:0:0:0:1'), 200);
     }
     for (let i = 1; i <= api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status(`2001:db8::${i}`), 200);
     assert.equal(await status('2001:db8:0:0:aaaa:bbbb:cccc:dddd'), 503);
@@ -175,15 +177,58 @@ test('IPv6 listeners are limited per /64 network, local addresses are not', asyn
     assert.equal(await status('2001:db8::1:2:3:4:5'), 200);
 });
 
+test('IPv4 addresses written as IPv6 keep their own limit and bans', async (t) => {
+    const { api, open } = await serve(t, { banlist: [['203.0.113.7'], ['2001:DB8:0:0:0:0:0:7']] });
+    const status = async (ip) => (await open({ 'x-forwarded-for': ip })).res.statusCode;
+    for (let i = 10; i <= 10 + api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status(`0:0:0:0:0:ffff:203.0.113.${i}`), 200);
+    for (let i = 1; i < api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status('203.0.113.10'), 200);
+    assert.equal(await status('::FFFF:cb00:710a'), 503);
+    assert.equal(await status('::ffff:cb00:7107'), 403);
+    assert.equal(await status('2001:db8::7'), 403);
+});
+
+test('requests that wait for a slow lookup count towards the limits', async (t) => {
+    const waiting = [];
+    const { api, native, open } = await serve(t, { helpers: { isBannedAS: () => new Promise((resolve) => waiting.push(resolve)) } });
+    const remote = { 'x-forwarded-for': '203.0.113.9' };
+    const pending = Array.from({ length: api.MAX_LISTENERS_PER_IP }, () => open(remote));
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(remote)).res.statusCode, 503);
+    assert.equal(waiting.length, api.MAX_LISTENERS_PER_IP, 'a refused request starts no lookup');
+    waiting.forEach((resolve) => resolve(false));
+    for (const { res } of await Promise.all(pending)) assert.equal(res.statusCode, 200);
+    assert.equal(native.FallbackClients.mp3.size, api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(remote)).res.statusCode, 503);
+});
+
+test('a visitor who leaves during the lookup frees the place', async (t) => {
+    const waiting = [];
+    const { api, native, open, port } = await serve(t, { helpers: { isBannedAS: () => new Promise((resolve) => waiting.push(resolve)) } });
+    const headers = { 'x-forwarded-for': '203.0.113.9' };
+    const requests = Array.from({ length: api.MAX_LISTENERS_PER_IP }, () => http.get({ port, path: api.ROUTE, headers, agent: false }).on('error', () => {}));
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(headers)).res.statusCode, 503);
+    requests.forEach((request) => request.destroy());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    http.get({ port, path: api.ROUTE, headers, agent: false }).on('error', () => {});
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP + 1);
+    assert.equal(native.FallbackClients.mp3.size, 0);
+    waiting.forEach((resolve) => resolve(true));
+});
+
 test('waits for the slowest answer of the core and then admits the listener', async (t) => {
     // 1.5 seconds for the address, then 5 seconds until the core gives up on the ban list.
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let called = false;
     const isBannedAS = () => { called = true; return new Promise((resolve) => setTimeout(() => resolve(false), 6500)); };
     const { open } = await serve(t, { helpers: { isBannedAS } });
-    const pending = open({ 'x-forwarded-for': '203.0.113.9' });
+    let answered = false;
+    const pending = open({ 'x-forwarded-for': '203.0.113.9' }).then((answer) => { answered = true; return answer; });
     while (!called) await new Promise(setImmediate);
-    t.mock.timers.tick(6500);
+    t.mock.timers.tick(6499);
+    for (let i = 0; i < 200; i++) await new Promise(setImmediate);
+    assert.equal(answered, false);
+    t.mock.timers.tick(1);
     assert.equal((await pending).res.statusCode, 200);
 });
 

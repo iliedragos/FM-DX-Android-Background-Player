@@ -144,7 +144,9 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
     assert.notEqual(p.stream(), null);
     assert.equal(p.calls.started, 1);
     assert.equal(p.stored(), '0');
-    await p.advance(5000);
+    await p.advance(4999);
+    assert.equal(p.calls.contextClosed, 0);
+    await p.advance(1);
     assert.equal(p.calls.contextClosed, 1, 'only the replaced context is closed');
     assert.equal(p.context.currentContextState(), 'running');
 });
@@ -342,9 +344,10 @@ test('a missing server part returns control to the original player', async () =>
     const off = page({ status: 404 });
     await flush();
     assert.deepEqual([off.hasButton(), off.timers.size], [false, 0]);
-    for (const status of [502, 503]) {
+    for (const status of [429, 502, 503]) {
         const temporary = page({ stored: '1', status });
         await flush();
+        assert.equal(temporary.hasButton(), true);
         assert.equal(temporary.click(), true);
     }
 });

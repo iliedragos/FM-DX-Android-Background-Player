@@ -35,9 +35,18 @@ const NETWORK_RECHECK_EVERY = 10;
 // The core waits up to 6.5 seconds for its two services and then lets the listener in.
 const NETWORK_CHECK_TIMEOUT_MS = 10 * 1000;
 
-const cleanIp = (ip) => String(ip || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+/** One spelling per address: compressed lower case IPv6, and IPv4 also when it is written as IPv6. */
+function cleanIp(ip) {
+    const address = String(ip || '').trim().split('%')[0];
+    if (!isIPv6(address)) return address;
+    const canonical = new URL(`http://[${address}]`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical);
+    if (!mapped) return canonical;
+    return mapped.slice(1).flatMap((part) => [Number.parseInt(part, 16) >> 8, Number.parseInt(part, 16) & 255]).join('.');
+}
+
 const isPrivateIp = (ip) => ip === '::1' ||
-    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(ip);
+    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(ip);
 const peerIp = (req) => cleanIp(req.socket.remoteAddress);
 
 function forwardedIps(req) {
@@ -49,7 +58,7 @@ function limitKey(ip) {
     if (!isIPv6(ip)) return ip;
     const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
     const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
-    return groups.slice(0, 4).map((group) => Number.parseInt(group, 16)).join(':');
+    return groups.slice(0, 4).join(':');
 }
 
 /**
@@ -166,6 +175,8 @@ class HttpListener {
 
 function createHandler(server) {
     const listeners = new Set();
+    // Requests that wait for the network lookup. They hold a place, so that a slow lookup cannot pile them up.
+    const admissions = new Set();
     const clients = server.FallbackClients.mp3;
 
     // A failed recheck keeps the listener, which passed the same check when it connected.
@@ -189,27 +200,35 @@ function createHandler(server) {
     // A page keeps its previous connection until the next one is audible, so one connection
     // with the same identifier and network takes no additional place.
     const overLimit = (client, id) => {
-        const own = [...listeners].filter((listener) => listener.client.limitKey === client.limitKey);
-        const replaced = id && own.filter((listener) => listener.id === id).length === 1 ? 1 : 0;
-        if (listeners.size - replaced >= MAX_LISTENERS) return true;
+        const all = [...listeners, ...admissions];
+        const own = all.filter((entry) => entry.client.limitKey === client.limitKey);
+        const replaced = id && own.filter((entry) => entry.id === id).length === 1 ? 1 : 0;
+        if (all.length - replaced >= MAX_LISTENERS) return true;
         return !client.isLocal && own.length - replaced >= MAX_LISTENERS_PER_IP;
     };
 
     return async (request, response) => {
         const client = getClient(request);
+        const id = typeof request.query?.c === 'string' && CLIENT_ID.test(request.query.c) ? request.query.c : '';
+        const admission = { client, id };
         let banned = true;
         try {
-            banned = isBanned(request) || await isBannedNetwork(client);
+            if (isBanned(request) || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
+            if (overLimit(client, id)) {
+                response.set('Retry-After', '30');
+                return refuse(response, 503, 'Too many listeners');
+            }
+            admissions.add(admission);
+            response.once('close', () => admissions.delete(admission));
+            banned = await isBannedNetwork(client);
         } catch (error) {
             logError(`${TAG} Access check failed: ${error.message}`);
+        } finally {
+            // Nothing below waits, so the place passes directly to the listener.
+            admissions.delete(admission);
         }
         if (response.destroyed) return;
-        if (banned || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
-        const id = typeof request.query?.c === 'string' && CLIENT_ID.test(request.query.c) ? request.query.c : '';
-        if (overLimit(client, id)) {
-            response.set('Retry-After', '30');
-            return refuse(response, 503, 'Too many listeners');
-        }
+        if (banned) return refuse(response, 403, 'Forbidden');
 
         response.status(200).set({
             'Content-Type': 'audio/mpeg',
