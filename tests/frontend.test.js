@@ -14,7 +14,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     let timerId = 0;
     const listeners = {};
     const elements = [];
-    const calls = { created: 0, destroyed: 0, contextClosed: 0, wakeReleased: 0, toasts: [] };
+    const calls = { created: 0, started: 0, destroyed: 0, contextClosed: 0, wakeReleased: 0, toasts: [] };
     const handlers = {};
     const buttons = {};
     const icon = { set: new Set(['fa-play']), classList: { toggle: (name, on) => (on ? icon.set.add(name) : icon.set.delete(name)) } };
@@ -25,10 +25,14 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     });
     class FakeAudio {
         constructor() {
-            Object.assign(this, { paused: true, ended: false, error: null, currentTime: 0, volume: 1, src: '', events: {}, plays: 0, reject: null });
+            Object.assign(this, { paused: true, ended: false, error: null, currentTime: 0, volume: 1, events: {}, plays: 0, reject: null });
             this.buffered = { length: 0 };
+            this.url = '';
             elements.push(this);
         }
+        get src() { return this.url; }
+        set src(value) { this.url = value; this.error = null; this.ended = false; this.paused = true; }
+        fail() { this.error = { code: 2 }; this.fire('error'); }
         addEventListener(type, handler) { this.events[type] = handler; }
         fire(type) { this.events[type]?.(); }
         play() { this.plays++; this.paused = false; return this.reject ? Promise.reject(this.reject) : Promise.resolve(); }
@@ -41,6 +45,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     const context = {
         console, URL, URLSearchParams, Promise, Audio: FakeAudio,
         performance: { now: () => now },
+        Date: class extends Date { static now() { return now; } },
         location: { search },
         navigator: { userAgent, ...(mediaSession ? { mediaSession: { playbackState: 'none', metadata: null, setActionHandler: (a, h) => { handlers[a] = h; } } } : {}) },
         MediaMetadata: class { constructor(data) { Object.assign(this, data); } },
@@ -63,7 +68,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     context.window = context;
     vm.createContext(context);
     vm.runInContext(`let Stream = null, shouldReconnect = true;
-        function createStream() { calls.created++; Stream = { Start() {}, Fallback: { Audio: { state: 'running', close() { calls.contextClosed++; } } },
+        function createStream() { calls.created++; Stream = { Start() { calls.started++; }, Fallback: { Audio: { state: 'running', close() { calls.contextClosed++; } } },
             WakeLock: { LockElement: { release() { calls.wakeReleased++; } } } }; }
         function destroyStream() { calls.destroyed++; Stream = null; }`, context);
     vm.runInContext(SOURCE, context);
@@ -82,6 +87,8 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
     const click = () => {
         let stopped = false;
         listeners.click({ target: { closest: () => ({}) }, preventDefault() {}, stopImmediatePropagation() { stopped = true; } });
+        // The core handler runs only when the plugin let the click through.
+        if (!stopped) vm.runInContext('if (Stream) destroyStream(); else { createStream(); Stream.Start(); }', context);
         return stopped;
     };
     return {
@@ -104,6 +111,7 @@ test('does nothing outside Android and on pages without a player', () => {
 test('leaves the standard player alone while the mode is off', () => {
     const p = page();
     assert.equal(p.click(), false);
+    assert.equal(p.calls.started, 1);
     assert.equal(p.elements.length, 0);
 });
 
@@ -120,6 +128,7 @@ test('switching while playing stops 3LAS, frees its resources and starts one ele
     p.toggle();
     assert.equal(p.audio().src, '');
     assert.notEqual(p.stream(), null);
+    assert.equal(p.calls.started, 1);
     assert.equal(p.stored(), '0');
 });
 
@@ -148,6 +157,7 @@ test('session pause keeps the element and play returns to a new live connection'
     p.handlers.play();
     assert.equal(p.elements.length, 1);
     assert.equal(p.audio().plays, 2);
+    assert.notEqual(p.audio().src, first);
     assert.equal(new URL(p.audio().src, 'http://h/').pathname, new URL(first, 'http://h/').pathname);
 });
 
@@ -177,27 +187,30 @@ test('retries are limited, and pause cancels them', async () => {
     const p = page({ stored: '1' });
     p.click();
     p.audio().fire('playing');
-    p.audio().fire('error');
+    p.audio().fail();
     await p.advance(1000);
     assert.equal(p.audio().plays, 2);
-    p.audio().fire('error');
+    p.audio().fail();
     p.handlers.pause();
     await p.advance(60000);
     assert.equal(p.audio().plays, 2);
 
     const q = page({ stored: '1' });
     q.click();
-    for (let i = 0; i < 5; i++) { q.audio().fire('error'); await q.advance(5000); }
+    for (let i = 0; i < 5; i++) { q.audio().fail(); await q.advance(5000); }
     assert.equal(q.audio().plays, 3);
     assert.equal(q.click(), false, 'the original player gets the next click');
+    assert.equal(q.calls.started, 1);
 });
 
 test('a silent stall reconnects', async () => {
     const p = page({ stored: '1' });
     p.click();
     p.audio().fire('playing');
+    const first = p.audio().src;
     await p.advance(20000);
     assert.equal(p.audio().plays, 2);
+    assert.notEqual(p.audio().src, first);
 });
 
 test('playback far behind live reconnects', async () => {
@@ -205,8 +218,10 @@ test('playback far behind live reconnects', async () => {
     p.lock(60000);
     p.click();
     p.audio().buffered = { length: 1, end: () => p.audio().currentTime + 15 };
+    const first = p.audio().src;
     await p.advance(2000);
     assert.equal(p.audio().plays, 2);
+    assert.notEqual(p.audio().src, first);
 });
 
 test('a rejected play asks for a tap and stops retrying', async () => {
@@ -274,6 +289,7 @@ test('a missing server part returns control to the original player', async () =>
     await flush();
     assert.equal(p.hasButton(), false);
     assert.equal(p.click(), false);
+    assert.equal(p.calls.started, 1);
     assert.equal(p.stored(), '1');
     const full = page({ stored: '1', status: 503 });
     await flush();
@@ -291,4 +307,45 @@ test('start time and clock samples are recorded separately', async () => {
     assert.deepEqual([...startups], [1200]);
     assert.equal(clock.length, 3);
     assert.equal(clock[2].wallMs - clock[0].wallMs, clock[2].mediaMs - clock[0].mediaMs);
+});
+
+test('events of a replaced source do not affect the new connection', async () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().fire('playing');
+    for (const type of ['pause', 'error', 'ended']) p.audio().fire(type);
+    assert.equal(p.context.AndroidBackgroundPlayer.report().wantPlay, true);
+    assert.equal(p.context.AndroidBackgroundPlayer.report().retries, 0);
+});
+
+test('a stream that recovers before the retry is not interrupted', async () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().fire('playing');
+    while (!p.context.AndroidBackgroundPlayer.report().retries) await p.advance(500);
+    p.audio().fire('playing');
+    p.audio().currentTime = 5;
+    await p.advance(3000);
+    assert.equal(p.audio().plays, 1);
+});
+
+test('the watchdog does not cancel a long retry delay', async () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().fire('playing');
+    for (let i = 0; i < 4; i++) { p.audio().fail(); await p.advance(1000 * 2 ** i); }
+    const plays = p.audio().plays;
+    p.audio().fail();
+    await p.advance(15000);
+    assert.equal(p.audio().plays, plays + 1);
+    assert.equal(p.context.AndroidBackgroundPlayer.report().retries, 5);
+});
+
+test('a repeated Play command does not reconnect', () => {
+    const p = page({ stored: '1' });
+    p.click();
+    p.audio().fire('playing');
+    p.handlers.play();
+    p.handlers.play();
+    assert.equal(p.audio().plays, 1);
 });

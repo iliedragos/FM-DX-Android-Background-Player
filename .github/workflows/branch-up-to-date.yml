@@ -87,6 +87,16 @@ jobs:
                 failed=$((failed + 1))
                 continue ;;
             esac
+            # Comparing takes time; do not post a result for a main that has moved on.
+            if ! current=$(gh api "repos/$REPO/commits/main" --jq .sha); then
+              echo "::warning::Could not read the current main."
+              failed=$((failed + 1))
+              break
+            fi
+            if [[ "$current" != "$MAIN_SHA" ]]; then
+              echo "main moved to $current; the newer run updates the remaining statuses."
+              break
+            fi
             if gh api -X POST "repos/$REPO/statuses/$head" -f state="$result" \
                 -f context=main-freshness -f description="$description" >/dev/null; then
               echo "Marked $head: $result ($state)."

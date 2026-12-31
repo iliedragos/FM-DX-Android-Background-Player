@@ -23,26 +23,67 @@ const MAX_LISTENERS_PER_IP = 4;
 const MAX_BUFFERED_BYTES = 256 * 1024;
 const MAX_SYNC_BYTES = 8 * 1024;
 const BAN_RECHECK_MS = 30 * 1000;
+// Network lookups may use a rate-limited service, so they are repeated less often.
+const NETWORK_RECHECK_EVERY = 10;
+const NETWORK_CHECK_TIMEOUT_MS = 5000;
 
 const cleanIp = (ip) => String(ip || '').trim().replace(/^::ffff:/, '');
+const isPrivateIp = (ip) => ip === '::1' || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
+const peerIp = (req) => cleanIp(req.socket.remoteAddress);
 
-/** Same address resolution as the core, including releases without helpers.getClient(). */
+function forwardedIps(req) {
+    return String(req.headers['x-forwarded-for'] || '').split(',').map(cleanIp).filter(Boolean);
+}
+
+/**
+ * Forwarded addresses count only when the connection comes from a proxy on this
+ * machine or network. The entry nearest to that proxy is used, because a client
+ * can write anything in front of it.
+ */
 function getClient(req) {
-    if (typeof helpers.getClient === 'function') return helpers.getClient(req);
-    const ip = cleanIp(String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]);
-    return { ip, isLocal: !ip || ip === '127.0.0.1' || ip === '::1' || /^(10\.|192\.168\.|172\.16\.)/.test(ip) };
+    const peer = peerIp(req);
+    const ip = (isPrivateIp(peer) && forwardedIps(req).reverse().find((address) => !isPrivateIp(address))) || peer;
+    return { ip, isLocal: isPrivateIp(ip) };
 }
 
 function isBanned(req) {
-    if (typeof helpers.isBanned === 'function') return Boolean(helpers.isBanned(req));
-    const addresses = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',').map(cleanIp);
+    if (typeof helpers.isBanned === 'function' && helpers.isBanned(req)) return true;
+    const addresses = [peerIp(req), ...forwardedIps(req)];
     return (serverConfig.webserver.banlist || []).some((entry) =>
         String(Array.isArray(entry) ? entry[0] : entry).split(',').some((ip) => addresses.includes(cleanIp(ip))));
 }
 
+/** Rejects when the lookup takes too long, so a request cannot wait for it forever. */
 async function isBannedNetwork(client) {
     if (client.isLocal || typeof helpers.isBannedAS !== 'function') return false;
-    return Boolean(await helpers.isBannedAS(client.ip));
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('network lookup timed out')), NETWORK_CHECK_TIMEOUT_MS);
+    });
+    try {
+        return Boolean(await Promise.race([helpers.isBannedAS(client.ip), timeout]));
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * True when another site embeds the stream. Browsers omit Sec-Fetch-Site on plain
+ * HTTP, where the referring page is compared instead. A proxy that hides the public
+ * host name makes that comparison impossible, so such requests are accepted.
+ */
+function isForeignPage(req) {
+    const site = req.headers['sec-fetch-site'];
+    if (site) return site !== 'same-origin' && site !== 'none';
+    const source = req.headers.origin || req.headers.referer;
+    if (!source) return false;
+    const publicHost = req.headers['x-forwarded-host'];
+    if (!publicHost && isPrivateIp(peerIp(req))) return false;
+    try {
+        return new URL(source).host !== String(publicHost || req.headers.host).split(',')[0].trim().toLowerCase();
+    } catch (_) {
+        return true;
+    }
 }
 
 /** Offset of the first plausible MPEG Layer III frame header, or -1. */
@@ -60,10 +101,10 @@ function findFrameStart(buffer) {
 
 /** Implements the part of the 3LAS StreamClient interface that the MP3 provider uses. */
 class HttpListener {
-    constructor(request, response, ip, onClose) {
+    constructor(request, response, client, onClose) {
         this.request = request;
         this.response = response;
-        this.ip = ip;
+        this.client = client;
         this.pending = Buffer.alloc(0);
         this.synced = false;
         this.closed = false;
@@ -105,8 +146,18 @@ function createHandler(server) {
     const listeners = new Set();
     const clients = server.FallbackClients.mp3;
 
+    // A failed recheck keeps the listener, which passed the same check when it connected.
+    const recheckListener = async (listener, includeNetwork) => {
+        try {
+            if (isBanned(listener.request) || (includeNetwork && await isBannedNetwork(listener.client))) listener.Destroy();
+        } catch (error) {
+            logError(`${TAG} Access recheck failed: ${error.message}`);
+        }
+    };
+    let rounds = 0;
     const recheck = setInterval(() => {
-        for (const listener of listeners) if (isBanned(listener.request)) listener.Destroy();
+        const includeNetwork = ++rounds % NETWORK_RECHECK_EVERY === 0;
+        for (const listener of listeners) recheckListener(listener, includeNetwork);
     }, BAN_RECHECK_MS);
     recheck.unref();
 
@@ -117,7 +168,7 @@ function createHandler(server) {
         if (listeners.size >= MAX_LISTENERS) return true;
         if (client.isLocal) return false;
         let count = 0;
-        for (const listener of listeners) if (listener.ip === client.ip) count++;
+        for (const listener of listeners) if (listener.client.ip === client.ip) count++;
         return count >= MAX_LISTENERS_PER_IP;
     };
 
@@ -130,8 +181,7 @@ function createHandler(server) {
             logError(`${TAG} Access check failed: ${error.message}`);
         }
         if (response.destroyed) return;
-        // Browsers send this header; it stops other sites from embedding the stream.
-        if (banned || request.headers['sec-fetch-site'] === 'cross-site') return refuse(response, 403, 'Forbidden');
+        if (banned || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
         if (overLimit(client)) {
             response.set('Retry-After', '30');
             return refuse(response, 503, 'Too many listeners');
@@ -148,7 +198,7 @@ function createHandler(server) {
 
         request.socket.setNoDelay(true);
         response.flushHeaders();
-        const listener = new HttpListener(request, response, client.ip, (closed) => {
+        const listener = new HttpListener(request, response, client, (closed) => {
             listeners.delete(closed);
             clients.delete(closed);
         });
@@ -168,5 +218,5 @@ audioServer.waitUntilReady.then(() => {
 }).catch((error) => logError(`${TAG} Initialisation failed: ${error.message}`));
 
 if (process.env.NODE_ENV === 'test') {
-    module.exports = { ROUTE, MAX_LISTENERS_PER_IP, MAX_BUFFERED_BYTES, findFrameStart, createHandler };
+    module.exports = { ROUTE, MAX_LISTENERS_PER_IP, MAX_BUFFERED_BYTES, BAN_RECHECK_MS, NETWORK_RECHECK_EVERY, NETWORK_CHECK_TIMEOUT_MS };
 }

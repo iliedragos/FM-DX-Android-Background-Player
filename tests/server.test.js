@@ -90,6 +90,8 @@ test('applies the ban list with and without the newer core helper', async (t) =>
     const legacy = await serve(t, { banlist: [['203.0.113.7,203.0.113.8', 'now', 'never', 'reason']] });
     assert.equal((await legacy.open({ 'x-forwarded-for': '203.0.113.8' })).res.statusCode, 403);
     assert.equal((await legacy.open({ 'x-forwarded-for': '203.0.113.9' })).res.statusCode, 200);
+    // A forged entry in front of the address added by the proxy does not hide it.
+    assert.equal((await legacy.open({ 'x-forwarded-for': '10.0.0.1, 203.0.113.8' })).res.statusCode, 403);
 });
 
 test('applies network bans and fails closed when the check fails', async (t) => {
@@ -104,7 +106,13 @@ test('applies network bans and fails closed when the check fails', async (t) => 
 test('refuses cross-site embedding', async (t) => {
     const { open } = await serve(t);
     assert.equal((await open({ 'sec-fetch-site': 'cross-site' })).res.statusCode, 403);
+    assert.equal((await open({ 'sec-fetch-site': 'same-site' })).res.statusCode, 403);
     assert.equal((await open({ 'sec-fetch-site': 'same-origin' })).res.statusCode, 200);
+    // Plain HTTP: browsers send no Fetch Metadata.
+    const forwarded = { 'x-forwarded-host': 'radio.example' };
+    assert.equal((await open({ ...forwarded, referer: 'http://other.example/' })).res.statusCode, 403);
+    assert.equal((await open({ ...forwarded, referer: 'http://radio.example/' })).res.statusCode, 200);
+    assert.equal((await open({ referer: 'http://radio.example/' })).res.statusCode, 200);
 });
 
 test('limits listeners per address', async (t) => {
@@ -112,7 +120,49 @@ test('limits listeners per address', async (t) => {
     const headers = { 'x-forwarded-for': '203.0.113.9' };
     for (let i = 0; i < api.MAX_LISTENERS_PER_IP; i++) assert.equal((await open(headers)).res.statusCode, 200);
     assert.equal((await open(headers)).res.statusCode, 503);
+    assert.equal((await open({ 'x-forwarded-for': '192.168.1.2, 203.0.113.9' })).res.statusCode, 503);
     assert.equal((await open({ 'x-forwarded-for': '203.0.113.10' })).res.statusCode, 200);
+});
+
+test('private 172.16.0.0/12 clients are local, neighbours are not', async (t) => {
+    const { api, open } = await serve(t);
+    for (let i = 0; i <= api.MAX_LISTENERS_PER_IP; i++) {
+        assert.equal((await open({ 'x-forwarded-for': '172.20.1.1' })).res.statusCode, 200);
+    }
+    for (let i = 0; i < api.MAX_LISTENERS_PER_IP; i++) await open({ 'x-forwarded-for': '172.32.1.1' });
+    assert.equal((await open({ 'x-forwarded-for': '172.32.1.1' })).res.statusCode, 503);
+});
+
+test('a hanging network lookup is refused after the timeout', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let called = false;
+    const { api, open } = await serve(t, { helpers: { isBannedAS: () => { called = true; return new Promise(() => {}); } } });
+    const pending = open({ 'x-forwarded-for': '203.0.113.9' });
+    while (!called) await new Promise(setImmediate);
+    t.mock.timers.tick(api.NETWORK_CHECK_TIMEOUT_MS);
+    assert.equal((await pending).res.statusCode, 403);
+});
+
+test('rechecks survive errors and drop newly banned networks', async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    let broken = false;
+    let banned = false;
+    const helpers = {
+        isBanned: () => { if (broken) throw new Error('ban list'); return false; },
+        isBannedAS: async () => banned
+    };
+    const { api, native, open, errors } = await serve(t, { helpers });
+    await open({ 'x-forwarded-for': '203.0.113.9' });
+    broken = true;
+    t.mock.timers.tick(api.BAN_RECHECK_MS);
+    await new Promise(setImmediate);
+    assert.equal(errors.length, 1);
+    assert.equal(native.FallbackClients.mp3.size, 1);
+    broken = false;
+    banned = true;
+    t.mock.timers.tick(api.BAN_RECHECK_MS * api.NETWORK_RECHECK_EVERY);
+    for (let i = 0; i < 500 && native.FallbackClients.mp3.size; i++) await new Promise(setImmediate);
+    assert.equal(native.FallbackClients.mp3.size, 0);
 });
 
 test('drops a slow client without affecting another listener', async (t) => {

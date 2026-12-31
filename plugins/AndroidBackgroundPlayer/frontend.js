@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.0';
+    const VERSION = '0.1.1';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -170,7 +170,7 @@
 
     function setSessionHandlers(active) {
         if (!('mediaSession' in navigator)) return;
-        for (const [action, handler] of [['play', start], ['pause', pause], ['stop', stop]]) {
+        for (const [action, handler] of [['play', resume], ['pause', pause], ['stop', stop]]) {
             try {
                 navigator.mediaSession.setActionHandler(action, active ? () => {
                     note(`session-${action}`);
@@ -181,6 +181,11 @@
     }
 
     // ---- playback ----
+
+    function clearRetry() {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+    }
 
     function releaseElement() {
         generation++;
@@ -208,6 +213,7 @@
                 connectedAt = 0;
                 lastClockSample = 0;
             }
+            clearRetry();
             everPlayed = true;
             retries = 0;
             pausedAt = 0;
@@ -225,13 +231,15 @@
         });
         on('pause', () => {
             // Calls, other players and headset removal pause the element. Do not fight them.
-            if (element.ended || element.error || pausedAt) return;
+            // An element that is not paused reports a pause that a newer play() has replaced.
+            if (!element.paused || element.ended || element.error || pausedAt) return;
             markPaused();
         });
         on('waiting');
         on('stalled');
-        on('ended', scheduleRetry);
-        on('error', scheduleRetry);
+        // The state check drops events that belong to a source replaced in the meantime.
+        on('ended', () => { if (element.ended) scheduleRetry(); });
+        on('error', () => { if (element.error) scheduleRetry(); });
         audio = element;
         return element;
     }
@@ -239,13 +247,13 @@
     function markPaused() {
         wantPlay = false;
         pausedAt = performance.now();
-        clearTimeout(retryTimer);
+        clearRetry();
         setPlaybackState('paused');
         setPlayIcon(false);
     }
 
     function connect() {
-        clearTimeout(retryTimer);
+        clearRetry();
         const element = ensureElement();
         const current = ++generation;
         pausedAt = 0;
@@ -276,6 +284,11 @@
         connect();
     }
 
+    /** Android may repeat the Play command; only a real resume opens a new connection. */
+    function resume() {
+        if (!wantPlay || retryTimer) start();
+    }
+
     function pause() {
         if (!audio || !wantPlay) return;
         markPaused();
@@ -287,7 +300,7 @@
         wantPlay = false;
         pausedAt = 0;
         published = '';
-        clearTimeout(retryTimer);
+        clearRetry();
         clearInterval(ticker);
         ticker = null;
         releaseElement();
@@ -299,7 +312,7 @@
 
     function scheduleRetry() {
         if (!wantPlay) return;
-        clearTimeout(retryTimer);
+        clearRetry();
         if (retries >= (everPlayed ? MAX_RETRIES : MAX_FIRST_RETRIES)) {
             if (everPlayed) {
                 stop();
@@ -309,8 +322,7 @@
         }
         const delay = Math.min(15000, 1000 * 2 ** retries++);
         note('retry', { delay, attempt: retries });
-        retryTimer = setTimeout(() => { if (wantPlay) connect(); }, delay);
-        progress = { time: -1, at: performance.now() + delay };
+        retryTimer = setTimeout(connect, delay);
     }
 
     function sampleClock(now) {
@@ -333,7 +345,8 @@
             if (pausedAt && now - pausedAt > PAUSE_RELEASE_MS) stop();
             return;
         }
-        if (!audio) return;
+        // The watchdog must not replace a reconnection that is already scheduled.
+        if (!audio || retryTimer) return;
         if (audio.currentTime !== progress.time) {
             progress = { time: audio.currentTime, at: now };
             sampleClock(now);
