@@ -1,0 +1,12 @@
+{
+  "version": "0.1.0",
+  "filesSha256": {
+    "plugins/AndroidBackgroundPlayer.js": "3a36af992cbaa78255319f8af37222ec4d51f298004a4847e52d6a9fe8230ea1",
+    "plugins/AndroidBackgroundPlayer/frontend.js": "50d4934128cfb515fc8c2b90e9d91ef691479ebeec804e09db819f54c6bd899d",
+    "plugins/AndroidBackgroundPlayer/frontend_server.js": "cd3c4eb23001afe63c07fa7176615e992c9ab5fa6ba8d66f4a06ee9c5fa2b066"
+  },
+  "upstreamFixtureCommit": "26ca0d2391d272a218c517b6fcf999776d06c672",
+  "testsPassed": 26,
+  "headlessChromeVerified": true,
+  "androidDeviceVerified": false
+}

@@ -1,0 +1,141 @@
+'use strict';
+process.env.NODE_ENV = 'test';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const Module = require('node:module');
+const path = require('node:path');
+
+const PLUGIN = path.resolve(__dirname, '../plugins/AndroidBackgroundPlayer/frontend_server.js');
+const FRAME = Buffer.concat([Buffer.from([0xff, 0xfb, 0x94, 0x00]), Buffer.alloc(380, 1)]);
+
+function load({ helpers = {}, banlist = [], server } = {}) {
+    const native = server === undefined ? { FallbackClients: { mp3: new Set() }, FallbackProvider: { mp3: {} } } : server;
+    const routes = {};
+    const errors = [];
+    const stubs = {
+        '../../server/stream/3las.server': { waitUntilReady: Promise.resolve(), Server: native },
+        '../../server/endpoints': { get: (route, handler) => { routes[route] = handler; } },
+        '../../server/helpers': helpers,
+        '../../server/server_config': { serverConfig: { webserver: { banlist } } },
+        '../../server/console': { logInfo() {}, logError: (message) => errors.push(message) }
+    };
+    const original = Module._load;
+    Module._load = function (request, ...rest) {
+        return Object.hasOwn(stubs, request) ? stubs[request] : original.call(this, request, ...rest);
+    };
+    delete require.cache[PLUGIN];
+    try { return { api: require(PLUGIN), native, routes, errors }; } finally { Module._load = original; }
+}
+
+async function serve(t, options) {
+    const loaded = load(options);
+    await new Promise(setImmediate);
+    const handler = loaded.routes[loaded.api.ROUTE];
+    const server = http.createServer((req, res) => {
+        // Minimal Express response surface used by the plugin.
+        res.status = (code) => { res.statusCode = code; return res; };
+        res.set = (name, value) => {
+            for (const [key, item] of typeof name === 'object' ? Object.entries(name) : [[name, value]]) res.setHeader(key, item);
+            return res;
+        };
+        res.type = (value) => res.set('Content-Type', value);
+        res.send = (body) => res.end(body);
+        handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const open = (headers = {}, method = 'GET') => new Promise((resolve, reject) => {
+        const req = http.request({ port: server.address().port, path: loaded.api.ROUTE, headers, method, agent: false }, (res) => {
+            res.on('error', () => {});
+            resolve({ req, res });
+        });
+        req.on('error', reject);
+        req.end();
+    });
+    return { ...loaded, open };
+}
+const until = async (check) => {
+    for (let i = 0; i < 200; i++) { if (check()) return; await new Promise((r) => setTimeout(r, 10)); }
+    assert.fail('condition not reached');
+};
+const broadcast = (native, chunk) => native.FallbackClients.mp3.forEach((client) => client.SendBinary(chunk));
+
+test('streams native MP3 from a frame boundary and releases the client', async (t) => {
+    const { native, open } = await serve(t);
+    const { req, res } = await open();
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers['content-type'], 'audio/mpeg');
+    assert.match(res.headers['cache-control'], /no-store/);
+    assert.equal(res.headers['content-length'], undefined);
+    assert.equal(native.FallbackClients.mp3.size, 1);
+    const first = new Promise((resolve) => res.once('data', resolve));
+    broadcast(native, Buffer.from([1, 2, 3]));
+    broadcast(native, Buffer.concat([Buffer.from([4, 5]), FRAME]));
+    assert.deepEqual(await first, FRAME);
+    req.destroy();
+    await until(() => native.FallbackClients.mp3.size === 0);
+});
+
+test('HEAD answers without joining the listeners', async (t) => {
+    const { native, open } = await serve(t);
+    const { res } = await open({}, 'HEAD');
+    assert.equal(res.statusCode, 200);
+    assert.equal(native.FallbackClients.mp3.size, 0);
+});
+
+test('applies the ban list with and without the newer core helper', async (t) => {
+    const viaHelper = await serve(t, { helpers: { isBanned: () => ['x'] } });
+    assert.equal((await viaHelper.open()).res.statusCode, 403);
+    const legacy = await serve(t, { banlist: [['203.0.113.7,203.0.113.8', 'now', 'never', 'reason']] });
+    assert.equal((await legacy.open({ 'x-forwarded-for': '203.0.113.8' })).res.statusCode, 403);
+    assert.equal((await legacy.open({ 'x-forwarded-for': '203.0.113.9' })).res.statusCode, 200);
+});
+
+test('applies network bans and fails closed when the check fails', async (t) => {
+    const remote = { 'x-forwarded-for': '203.0.113.9' };
+    const banned = await serve(t, { helpers: { isBannedAS: async () => true } });
+    assert.equal((await banned.open(remote)).res.statusCode, 403);
+    const failing = await serve(t, { helpers: { isBannedAS: async () => { throw new Error('lookup'); } } });
+    assert.equal((await failing.open(remote)).res.statusCode, 403);
+    assert.equal(failing.native.FallbackClients.mp3.size, 0);
+});
+
+test('refuses cross-site embedding', async (t) => {
+    const { open } = await serve(t);
+    assert.equal((await open({ 'sec-fetch-site': 'cross-site' })).res.statusCode, 403);
+    assert.equal((await open({ 'sec-fetch-site': 'same-origin' })).res.statusCode, 200);
+});
+
+test('limits listeners per address', async (t) => {
+    const { api, open } = await serve(t);
+    const headers = { 'x-forwarded-for': '203.0.113.9' };
+    for (let i = 0; i < api.MAX_LISTENERS_PER_IP; i++) assert.equal((await open(headers)).res.statusCode, 200);
+    assert.equal((await open(headers)).res.statusCode, 503);
+    assert.equal((await open({ 'x-forwarded-for': '203.0.113.10' })).res.statusCode, 200);
+});
+
+test('drops a slow client without affecting another listener', async (t) => {
+    const { native, open } = await serve(t);
+    const slow = await open();
+    slow.res.pause();
+    const good = await open();
+    let received = 0;
+    good.res.on('data', (chunk) => { received += chunk.length; });
+    const chunk = Buffer.concat(Array(128).fill(FRAME));
+    let sent = 0;
+    for (let i = 0; i < 600 && native.FallbackClients.mp3.size > 1; i++) {
+        broadcast(native, chunk);
+        sent += chunk.length;
+        await new Promise((r) => setTimeout(r, 2));
+    }
+    await until(() => native.FallbackClients.mp3.size === 1);
+    await until(() => received === sent);
+});
+
+test('stays inactive on an unsupported core', async () => {
+    const { routes, errors } = load({ server: {} });
+    await new Promise(setImmediate);
+    assert.deepEqual(routes, {});
+    assert.equal(errors.length, 1);
+});
