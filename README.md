@@ -22,13 +22,45 @@ browsers can keep playing and show in the system media controls.
 - Starts no additional encoder and changes no FM-DX file.
 - If the server part is missing or the core is not compatible, the switch disappears and the original player stays in use.
 
-## Installation
+## How to
 
-1. Copy the contents of `plugins/` into the `plugins/` folder of FM-DX Webserver.
-2. Restart the server, enable **Android Background Player** in the admin panel, then restart it again.
-3. Open the receiver on an Android phone, tap **Background: off** above the bottom bar to turn it on, then tap Play.
+### Install
 
-To remove it, disable the plugin, delete `AndroidBackgroundPlayer.js` and `AndroidBackgroundPlayer/`, and restart.
+1. Download this repository (**Code > Download ZIP**) and extract it.
+2. Copy the contents of its `plugins/` folder into the `plugins/` folder of FM-DX Webserver. You should have
+   `plugins/AndroidBackgroundPlayer.js` and the folder `plugins/AndroidBackgroundPlayer/`.
+3. Restart FM-DX Webserver.
+4. Open the admin panel, enable **Android Background Player** in the plugin list and save.
+5. Restart FM-DX Webserver again. The console should show
+   `[Android Background Player] Native MP3 stream available at /android-background-player/live.mp3`.
+
+### Listen on the phone
+
+1. Open the receiver in an Android browser. The switch is at the bottom right, above the bottom bar.
+2. Tap **Background: off** so that it shows **Background: on**. The browser remembers this choice.
+3. Tap **Play**. Audio starts after about two seconds.
+4. Open the notification panel. The player shows the station, RadioText, the station logo and Pause.
+5. To return to low-delay audio, for example while tuning, tap **Background: on** again.
+
+### Update
+
+Replace the same files with the new ones, restart FM-DX Webserver and reload the page on the phone.
+See the [changelog](CHANGELOG.md).
+
+### Remove
+
+Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `AndroidBackgroundPlayer/`, and restart.
+
+### If something does not work
+
+| Problem | What to check |
+| --- | --- |
+| No **Background** switch | Use an Android browser. Restart the server after enabling the plugin and look for the console line above. |
+| No player on a computer | Expected. The notification player is an Android feature. |
+| No audio with Background on | Open `/android-background-player/live.mp3` on the receiver's address. If it does not play, check the server or its proxy. |
+| No player in Samsung Internet | Known issue, not solved. Enable **Useful features > Background play** and the browser's **Media** notifications, or use Chrome. |
+| Station logo missing | Install the Station Logo plugin. Unknown stations show the FM-DX image. |
+| Something else | Add `?abpDebug=1` to the address, repeat the problem, tap **Save log** and attach the file to an issue. |
 
 ## Limitations
 
