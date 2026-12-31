@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '1.0.0';
+    const VERSION = '1.0.1';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -36,6 +36,8 @@
     const ARTWORK_BACKGROUND = '#15191c';
     const CLOCK_SAMPLE_MS = 30000;
     const MAX_CLOCK_SAMPLES = 240;
+    // Meters of other plugins need this long to fall to zero on the silent context.
+    const CONTEXT_CLOSE_MS = 5000;
 
     const params = new URLSearchParams(location.search);
     const debug = params.get('abpDebug') === '1';
@@ -137,7 +139,10 @@
         shouldReconnect = false;
         destroyStream();
         // The core leaves both of these open, which would compete with the audio element.
-        if (context && context.state !== 'closed') Promise.resolve(context.close()).catch(() => {});
+        // A context closed at once would freeze the meters of other plugins on their last reading.
+        if (context) setTimeout(() => {
+            if (context.state !== 'closed') Promise.resolve(context.close()).catch(() => {});
+        }, CONTEXT_CLOSE_MS);
         if (typeof wakeLock?.release === 'function') Promise.resolve(wakeLock.release()).catch(() => {});
         else if (typeof wakeLock?.pause === 'function') wakeLock.pause();
         return true;
@@ -554,8 +559,8 @@
         try {
             const response = await fetch(STREAM_URL, { method: 'HEAD', cache: 'no-store' });
             note('server-check', { status: response.status });
-            // 503 means that the listener limit is reached, not that the route is missing.
-            if (response.ok || response.status === 503) return;
+            // Other errors are temporary: the listener limit, a rate limit, or a proxy while FM-DX restarts.
+            if (response.status !== 403 && response.status !== 404) return;
             if (enabled) disableForSession();
             else removeSwitch();
         } catch (error) {

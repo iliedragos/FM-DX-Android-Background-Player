@@ -7,25 +7,35 @@ const Module = require('node:module');
 const path = require('node:path');
 
 const PLUGIN = path.resolve(__dirname, '../plugins/AndroidBackgroundPlayer/frontend_server.js');
+const AUDIO = '../../server/stream/3las.server';
 const FRAME = Buffer.concat([Buffer.from([0xff, 0xfb, 0x94, 0x00]), Buffer.alloc(380, 1)]);
 
-function load({ helpers = {}, banlist = [], server, bitrate } = {}) {
+function load({ helpers = {}, banlist = [], server, bitrate, coreLoadsAudio = true } = {}) {
     const native = server === undefined ? { FallbackClients: { mp3: new Set() }, FallbackProvider: { mp3: {} } } : server;
     const routes = {};
     const errors = [];
+    const audio = coreLoadsAudio && { waitUntilReady: Promise.resolve(), Server: native };
     const stubs = {
-        '../../server/stream/3las.server': { waitUntilReady: Promise.resolve(), Server: native },
         '../../server/endpoints': { get: (route, handler) => { routes[route] = handler; } },
         '../../server/helpers': helpers,
         '../../server/server_config': { serverConfig: { webserver: { banlist }, audio: { audioBitrate: bitrate } } },
         '../../server/console': { logInfo() {}, logError: (message) => errors.push(message) }
     };
-    const original = Module._load;
+    const { _load, _resolveFilename } = Module;
     Module._load = function (request, ...rest) {
-        return Object.hasOwn(stubs, request) ? stubs[request] : original.call(this, request, ...rest);
+        // Loading the audio server from the plugin stops FM-DX Webserver 1.3.9 and older.
+        assert.notEqual(request, AUDIO);
+        return Object.hasOwn(stubs, request) ? stubs[request] : _load.call(this, request, ...rest);
+    };
+    Module._resolveFilename = function (request, ...rest) {
+        return request === AUDIO ? AUDIO : _resolveFilename.call(this, request, ...rest);
     };
     delete require.cache[PLUGIN];
-    try { return { api: require(PLUGIN), native, routes, errors }; } finally { Module._load = original; }
+    if (audio) require.cache[AUDIO] = { exports: audio };
+    try { return { api: require(PLUGIN), native, routes, errors }; } finally {
+        Object.assign(Module, { _load, _resolveFilename });
+        delete require.cache[AUDIO];
+    }
 }
 
 async function serve(t, options) {
@@ -54,7 +64,7 @@ async function serve(t, options) {
         req.on('error', reject);
         req.end();
     });
-    return { ...loaded, open };
+    return { ...loaded, open, port: server.address().port };
 }
 const until = async (check) => {
     for (let i = 0; i < 200; i++) { if (check()) return; await new Promise((r) => setTimeout(r, 10)); }
@@ -68,6 +78,7 @@ test('streams native MP3 from a frame boundary and releases the client', async (
     assert.equal(res.statusCode, 200);
     assert.equal(res.headers['content-type'], 'audio/mpeg');
     assert.match(res.headers['cache-control'], /no-store/);
+    assert.equal(res.headers['cross-origin-resource-policy'], 'same-origin');
     assert.equal(res.headers['content-length'], undefined);
     assert.equal(native.FallbackClients.mp3.size, 1);
     const first = new Promise((resolve) => res.once('data', resolve));
@@ -113,6 +124,10 @@ test('refuses cross-site embedding', async (t) => {
     const forwarded = { 'x-forwarded-host': 'radio.example' };
     assert.equal((await open({ ...forwarded, referer: 'http://other.example/' })).res.statusCode, 403);
     assert.equal((await open({ ...forwarded, referer: 'http://radio.example/' })).res.statusCode, 200);
+    // Some proxies forward the default port or keep the case that the visitor typed.
+    assert.equal((await open({ 'x-forwarded-host': 'Radio.example:80', referer: 'http://radio.example/' })).res.statusCode, 200);
+    assert.equal((await open({ 'x-forwarded-host': 'radio.example:443', referer: 'https://radio.example/' })).res.statusCode, 200);
+    assert.equal((await open({ 'x-forwarded-host': 'radio.example:81', referer: 'http://radio.example/' })).res.statusCode, 403);
     assert.equal((await open({ referer: 'http://radio.example/' })).res.statusCode, 200);
 });
 
@@ -144,6 +159,77 @@ test('private 172.16.0.0/12 clients are local, neighbours are not', async (t) =>
     }
     for (let i = 0; i < api.MAX_LISTENERS_PER_IP; i++) await open({ 'x-forwarded-for': '172.32.1.1' });
     assert.equal((await open({ 'x-forwarded-for': '172.32.1.1' })).res.statusCode, 503);
+});
+
+test('IPv6 listeners are limited per /64 network, local addresses are not', async (t) => {
+    const { api, open } = await serve(t);
+    const status = async (ip) => (await open({ 'x-forwarded-for': ip })).res.statusCode;
+    for (let i = 0; i <= api.MAX_LISTENERS_PER_IP; i++) {
+        assert.equal(await status(`fd12:3456::${i}`), 200);
+        assert.equal(await status(`fe80::${i}%eth0`), 200);
+        assert.equal(await status('0:0:0:0:0:0:0:1'), 200);
+        assert.equal(await status('FE80:0:0:0:0:0:0:1'), 200);
+    }
+    for (let i = 1; i <= api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status(`2001:db8::${i}`), 200);
+    assert.equal(await status('2001:db8:0:0:aaaa:bbbb:cccc:dddd'), 503);
+    assert.equal(await status('2001:0db8::1:2:3:4'), 503);
+    assert.equal(await status('2001:db8:0:1::1'), 200);
+    assert.equal(await status('2001:db8::1:2:3:4:5'), 200);
+});
+
+test('IPv4 addresses written as IPv6 keep their own limit and bans', async (t) => {
+    const { api, open } = await serve(t, { banlist: [['203.0.113.7'], ['2001:DB8:0:0:0:0:0:7']] });
+    const status = async (ip) => (await open({ 'x-forwarded-for': ip })).res.statusCode;
+    for (let i = 10; i <= 10 + api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status(`0:0:0:0:0:ffff:203.0.113.${i}`), 200);
+    for (let i = 1; i < api.MAX_LISTENERS_PER_IP; i++) assert.equal(await status('203.0.113.10'), 200);
+    assert.equal(await status('::FFFF:cb00:710a'), 503);
+    assert.equal(await status('::ffff:cb00:7107'), 403);
+    assert.equal(await status('2001:db8::7'), 403);
+});
+
+test('requests that wait for a slow lookup count towards the limits', async (t) => {
+    const waiting = [];
+    const { api, native, open } = await serve(t, { helpers: { isBannedAS: () => new Promise((resolve) => waiting.push(resolve)) } });
+    const remote = { 'x-forwarded-for': '203.0.113.9' };
+    const pending = Array.from({ length: api.MAX_LISTENERS_PER_IP }, () => open(remote));
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(remote)).res.statusCode, 503);
+    assert.equal(waiting.length, api.MAX_LISTENERS_PER_IP, 'a refused request starts no lookup');
+    waiting.forEach((resolve) => resolve(false));
+    for (const { res } of await Promise.all(pending)) assert.equal(res.statusCode, 200);
+    assert.equal(native.FallbackClients.mp3.size, api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(remote)).res.statusCode, 503);
+});
+
+test('a visitor who leaves during the lookup frees the place', async (t) => {
+    const waiting = [];
+    const { api, native, open, port } = await serve(t, { helpers: { isBannedAS: () => new Promise((resolve) => waiting.push(resolve)) } });
+    const headers = { 'x-forwarded-for': '203.0.113.9' };
+    const requests = Array.from({ length: api.MAX_LISTENERS_PER_IP }, () => http.get({ port, path: api.ROUTE, headers, agent: false }).on('error', () => {}));
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP);
+    assert.equal((await open(headers)).res.statusCode, 503);
+    requests.forEach((request) => request.destroy());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    http.get({ port, path: api.ROUTE, headers, agent: false }).on('error', () => {});
+    await until(() => waiting.length === api.MAX_LISTENERS_PER_IP + 1);
+    assert.equal(native.FallbackClients.mp3.size, 0);
+    waiting.forEach((resolve) => resolve(true));
+});
+
+test('waits for the slowest answer of the core and then admits the listener', async (t) => {
+    // 1.5 seconds for the address, then 5 seconds until the core gives up on the ban list.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let called = false;
+    const isBannedAS = () => { called = true; return new Promise((resolve) => setTimeout(() => resolve(false), 6500)); };
+    const { open } = await serve(t, { helpers: { isBannedAS } });
+    let answered = false;
+    const pending = open({ 'x-forwarded-for': '203.0.113.9' }).then((answer) => { answered = true; return answer; });
+    while (!called) await new Promise(setImmediate);
+    t.mock.timers.tick(6499);
+    for (let i = 0; i < 200; i++) await new Promise(setImmediate);
+    assert.equal(answered, false);
+    t.mock.timers.tick(1);
+    assert.equal((await pending).res.statusCode, 200);
 });
 
 test('a hanging network lookup is refused after the timeout', async (t) => {
@@ -203,6 +289,13 @@ test('the slow client limit follows the bitrate', () => {
 
 test('stays inactive on an unsupported core', async () => {
     const { routes, errors } = load({ server: {} });
+    await new Promise(setImmediate);
+    assert.deepEqual(routes, {});
+    assert.equal(errors.length, 1);
+});
+
+test('stays inactive when the core has not loaded the audio server', async () => {
+    const { routes, errors } = load({ coreLoadsAudio: false });
     await new Promise(setImmediate);
     assert.deepEqual(routes, {});
     assert.equal(errors.length, 1);

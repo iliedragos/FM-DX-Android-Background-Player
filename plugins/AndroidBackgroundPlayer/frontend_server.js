@@ -9,11 +9,15 @@
  * joins the native MP3 client set through a small adapter.
  */
 
-const audioServer = require('../../server/stream/3las.server');
+const { isIPv6 } = require('node:net');
 const router = require('../../server/endpoints');
 const helpers = require('../../server/helpers');
 const { serverConfig } = require('../../server/server_config');
 const { logInfo, logError } = require('../../server/console');
+
+// Before FM-DX Webserver 1.3.10 this file is a separate program, and loading it here stops the
+// whole server. Newer versions have already loaded it, so only a loaded module is used.
+const audioServer = require.cache[require.resolve('../../server/stream/3las.server')]?.exports;
 
 const TAG = '[Android Background Player]';
 const ROUTE = '/android-background-player/live.mp3';
@@ -28,14 +32,33 @@ const MAX_SYNC_BYTES = 8 * 1024;
 const BAN_RECHECK_MS = 30 * 1000;
 // Network lookups may use a rate-limited service, so they are repeated less often.
 const NETWORK_RECHECK_EVERY = 10;
-const NETWORK_CHECK_TIMEOUT_MS = 5000;
+// The core waits up to 6.5 seconds for its two services and then lets the listener in.
+const NETWORK_CHECK_TIMEOUT_MS = 10 * 1000;
 
-const cleanIp = (ip) => String(ip || '').trim().replace(/^::ffff:/, '');
-const isPrivateIp = (ip) => ip === '::1' || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
+/** One spelling per address: compressed lower case IPv6, and IPv4 also when it is written as IPv6. */
+function cleanIp(ip) {
+    const address = String(ip || '').trim().split('%')[0];
+    if (!isIPv6(address)) return address;
+    const canonical = new URL(`http://[${address}]`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(canonical);
+    if (!mapped) return canonical;
+    return mapped.slice(1).flatMap((part) => [Number.parseInt(part, 16) >> 8, Number.parseInt(part, 16) & 255]).join('.');
+}
+
+const isPrivateIp = (ip) => ip === '::1' ||
+    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(ip);
 const peerIp = (req) => cleanIp(req.socket.remoteAddress);
 
 function forwardedIps(req) {
     return String(req.headers['x-forwarded-for'] || '').split(',').map(cleanIp).filter(Boolean);
+}
+
+/** One IPv6 customer owns a whole /64 network, so the limit counts networks instead of addresses. */
+function limitKey(ip) {
+    if (!isIPv6(ip)) return ip;
+    const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
+    const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+    return groups.slice(0, 4).join(':');
 }
 
 /**
@@ -46,7 +69,7 @@ function forwardedIps(req) {
 function getClient(req) {
     const peer = peerIp(req);
     const ip = (isPrivateIp(peer) && forwardedIps(req).reverse().find((address) => !isPrivateIp(address))) || peer;
-    return { ip, isLocal: isPrivateIp(ip) };
+    return { ip, limitKey: limitKey(ip), isLocal: isPrivateIp(ip) };
 }
 
 function isBanned(req) {
@@ -73,7 +96,8 @@ async function isBannedNetwork(client) {
 /**
  * True when another site embeds the stream. Browsers omit Sec-Fetch-Site on plain
  * HTTP, where the referring page is compared instead. A proxy that hides the public
- * host name makes that comparison impossible, so such requests are accepted.
+ * host name makes that comparison impossible, so such requests are accepted and the
+ * browser itself blocks the audio, because of Cross-Origin-Resource-Policy.
  */
 function isForeignPage(req) {
     const site = req.headers['sec-fetch-site'];
@@ -83,7 +107,10 @@ function isForeignPage(req) {
     const publicHost = req.headers['x-forwarded-host'];
     if (!publicHost && isPrivateIp(peerIp(req))) return false;
     try {
-        return new URL(source).host !== String(publicHost || req.headers.host).split(',')[0].trim().toLowerCase();
+        const page = new URL(source);
+        // Parsed like the page address, because a proxy may write the default port.
+        const own = new URL(`${page.protocol}//${String(publicHost || req.headers.host).split(',')[0].trim()}`);
+        return page.host !== own.host;
     } catch (_) {
         return true;
     }
@@ -148,6 +175,8 @@ class HttpListener {
 
 function createHandler(server) {
     const listeners = new Set();
+    // Requests that wait for the network lookup. They hold a place, so that a slow lookup cannot pile them up.
+    const admissions = new Set();
     const clients = server.FallbackClients.mp3;
 
     // A failed recheck keeps the listener, which passed the same check when it connected.
@@ -169,35 +198,44 @@ function createHandler(server) {
         response.status(status).set('Cache-Control', 'no-store').type('text/plain').send(message);
     };
     // A page keeps its previous connection until the next one is audible, so one connection
-    // with the same identifier and address takes no additional place.
+    // with the same identifier and network takes no additional place.
     const overLimit = (client, id) => {
-        const own = [...listeners].filter((listener) => listener.client.ip === client.ip);
-        const replaced = id && own.filter((listener) => listener.id === id).length === 1 ? 1 : 0;
-        if (listeners.size - replaced >= MAX_LISTENERS) return true;
+        const all = [...listeners, ...admissions];
+        const own = all.filter((entry) => entry.client.limitKey === client.limitKey);
+        const replaced = id && own.filter((entry) => entry.id === id).length === 1 ? 1 : 0;
+        if (all.length - replaced >= MAX_LISTENERS) return true;
         return !client.isLocal && own.length - replaced >= MAX_LISTENERS_PER_IP;
     };
 
     return async (request, response) => {
         const client = getClient(request);
+        const id = typeof request.query?.c === 'string' && CLIENT_ID.test(request.query.c) ? request.query.c : '';
+        const admission = { client, id };
         let banned = true;
         try {
-            banned = isBanned(request) || await isBannedNetwork(client);
+            if (isBanned(request) || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
+            if (overLimit(client, id)) {
+                response.set('Retry-After', '30');
+                return refuse(response, 503, 'Too many listeners');
+            }
+            admissions.add(admission);
+            response.once('close', () => admissions.delete(admission));
+            banned = await isBannedNetwork(client);
         } catch (error) {
             logError(`${TAG} Access check failed: ${error.message}`);
+        } finally {
+            // Nothing below waits, so the place passes directly to the listener.
+            admissions.delete(admission);
         }
         if (response.destroyed) return;
-        if (banned || isForeignPage(request)) return refuse(response, 403, 'Forbidden');
-        const id = typeof request.query?.c === 'string' && CLIENT_ID.test(request.query.c) ? request.query.c : '';
-        if (overLimit(client, id)) {
-            response.set('Retry-After', '30');
-            return refuse(response, 503, 'Too many listeners');
-        }
+        if (banned) return refuse(response, 403, 'Forbidden');
 
         response.status(200).set({
             'Content-Type': 'audio/mpeg',
             'Cache-Control': 'no-store, no-transform',
             'Accept-Ranges': 'none',
             'X-Content-Type-Options': 'nosniff',
+            'Cross-Origin-Resource-Policy': 'same-origin',
             'X-Accel-Buffering': 'no'
         });
         if (request.method === 'HEAD') return response.end();
@@ -213,10 +251,10 @@ function createHandler(server) {
     };
 }
 
-audioServer.waitUntilReady.then(() => {
-    const server = audioServer.Server;
+Promise.resolve(audioServer?.waitUntilReady).then(() => {
+    const server = audioServer?.Server;
     if (!(server?.FallbackClients?.mp3 instanceof Set) || !server.FallbackProvider?.mp3 || typeof router?.get !== 'function') {
-        logError(`${TAG} This FM-DX Webserver version is not supported. The plugin stays inactive.`);
+        logError(`${TAG} This FM-DX Webserver version is not supported (1.3.10 or newer is needed). The plugin stays inactive.`);
         return;
     }
     router.get(ROUTE, createHandler(server));
