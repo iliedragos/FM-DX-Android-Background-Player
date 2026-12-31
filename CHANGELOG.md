@@ -1,6 +1,13 @@
 # Changelog
 
-All versions so far are test builds.
+## 1.0.0 - 2026-12-31
+
+First stable release.
+
+- Android media controls with station name, RadioText, station logo, Play and Pause.
+- Audio continues in the background, in Chrome and Samsung Internet.
+- Works with the native FM-DX audio engine and with the OPUS plugin, without changes to either.
+- Bans, listener limits and slow client handling on the server.
 
 ## 0.1.5 - 2026-12-31
 
@@ -12,7 +19,7 @@ All versions so far are test builds.
 
 - Resuming from the notification no longer closes and reopens the Android player: the previous player stays until the
   new live connection is audible. Reconnecting while playing works the same way.
-- The Android player is confirmed in Samsung Internet.
+- The Android player also appears in Samsung Internet.
 
 ## 0.1.3 - 2026-12-31
 
@@ -37,5 +44,5 @@ All versions so far are test builds.
 
 ## 0.1.0 - 2026-12-31
 
-- First test build: optional background mode that plays the native FM-DX MP3 stream through an audio element, with
+- First version: optional background mode that plays the native FM-DX MP3 stream through an audio element, with
   Android media controls. Works with and without the OPUS plugin and changes no FM-DX file.
