@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.2';
+    const VERSION = '0.1.3';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';
@@ -28,6 +28,11 @@
     const ARTWORK_SIZE = 512;
     // After retuning, the page may still show the previous logo while the new one loads.
     const STALE_LOGO_MS = 10000;
+    // Station details must stay unchanged this long before they are shown.
+    const SETTLE_MS = 5000;
+    const INCOMPLETE_MS = 15000;
+    const METADATA_INTERVAL_MS = 20000;
+    const RECEIVER_NAME = document.title;
     const ARTWORK_BACKGROUND = '#15191c';
     const CLOCK_SAMPLE_MS = 30000;
     const MAX_CLOCK_SAMPLES = 240;
@@ -52,8 +57,8 @@
     let pausedAt = 0;
     let progress = { time: -1, at: 0 };
     let lastLeadRestart = 0;
-    let station = { key: '', ps: '', candidate: '', oldLogo: '', since: 0 };
-    let published = '';
+    let station = { key: '', fields: {}, oldLogo: '', since: 0 };
+    let published = null;
     let artworkCache = { source: '', artwork: null };
     let connectedAt = 0;
     let lastClockSample = 0;
@@ -183,34 +188,69 @@
         return artwork;
     }
 
-    function publishMetadata() {
-        if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
+    /** Returns the last value that stayed unchanged long enough, or undefined before that. */
+    function settle(name, value, now) {
+        const field = station.fields[name] ??= { value, at: now };
+        if (field.value !== value) {
+            field.value = value;
+            field.at = now;
+        }
+        if (now - field.at >= SETTLE_MS) field.settled = value;
+        return field.settled;
+    }
+
+    /** Collects what the page knows about the station; runs also before playback starts. */
+    function observeStation() {
+        const now = performance.now();
         const data = window.parsedData || {};
         const frequency = Number(data.freq);
         const key = Number.isFinite(frequency) && frequency > 0 ? frequency.toFixed(2) : '';
         if (key !== station.key) {
             const oldLogo = station.key ? artworkCache.source : '';
-            station = { key, ps: '', candidate: '', oldLogo, since: performance.now() };
+            station = { key, fields: {}, oldLogo, since: now };
         }
-
-        // A PS is used only after two identical readings, which filters scrolling and partial text.
-        const raw = String(data.ps ?? '');
-        const ps = raw.includes('?') ? '' : cleanText(raw.replace(/_/g, ' '));
-        if (ps && ps === station.candidate) station.ps = ps;
-        station.candidate = ps;
+        const rawPs = String(data.ps ?? '');
+        const ps = rawPs.includes('?') ? '' : cleanText(rawPs.replace(/_/g, ' '));
+        // RadioText has two buffers that hold separate messages; the flag names the one on air.
+        const texts = [cleanText(data.rt0), cleanText(data.rt1)];
+        const text = Number(data.rt_flag) === 1 ? texts[1] || texts[0] : texts[0] || texts[1];
+        const logo = stationLogo(key);
+        const title = settle('title', cleanText(data.txInfo?.tx) || ps, now);
+        const artist = settle('artist', text, now);
+        const logoSource = settle('logo', logo?.src ?? '', now);
+        if (logo && logo.src === logoSource) logoArtwork(logo);
 
         const label = key ? `${key} MHz` : '';
-        const title = cleanText(data.txInfo?.tx) || station.ps || (label ? `FM-DX · ${label}` : 'FM-DX');
-        const text = cleanText(`${data.rt0 ?? ''} ${data.rt1 ?? ''}`);
-        const metadata = { title, artist: text || label, album: cleanText(document.title) };
-        const logo = stationLogo(key);
-        const next = JSON.stringify([metadata, logo?.src]);
-        if (next === published) return;
-        published = next;
-        metadata.artwork = [logo ? logoArtwork(logo) :
-            { src: new URL('images/openradio_logo_neutral.png', document.baseURI).href, type: 'image/png' }];
+        return {
+            now,
+            key,
+            complete: [title, artist, logoSource].every((value) => value !== undefined),
+            title: title || (label ? `FM-DX · ${label}` : 'FM-DX'),
+            artist: artist || label,
+            artwork: (logoSource && logoSource === artworkCache.source && artworkCache.artwork) ||
+                { src: new URL('images/openradio_logo_neutral.png', document.baseURI).href, type: 'image/png' }
+        };
+    }
+
+    /**
+     * Chrome for Android redraws the notification three times for every metadata change,
+     * which restarts its scrolling text. Changes are therefore grouped and limited.
+     */
+    function publishMetadata(info) {
+        if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
+        const { now, key, title, artist, artwork } = info;
+        const complete = info.complete || now - station.since >= INCOMPLETE_MS;
+        if (published && published.key === key) {
+            if (!complete || (published.complete && now - published.at < METADATA_INTERVAL_MS)) return;
+            if (published.title === title && published.artist === artist && published.artwork === artwork.src) {
+                published.complete = true;
+                return;
+            }
+        }
+        published = { key, title, artist, artwork: artwork.src, complete, at: now };
         try {
-            navigator.mediaSession.metadata = new MediaMetadata(metadata);
+            navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: RECEIVER_NAME, artwork: [artwork] });
+            note('metadata');
         } catch (error) {
             note('metadata-error', { name: error.name });
         }
@@ -330,8 +370,7 @@
         retries = 0;
         setPlayIcon(true);
         setSessionHandlers(true);
-        publishMetadata();
-        if (!ticker) ticker = setInterval(tick, TICK_MS);
+        publishMetadata(observeStation());
         note('start');
         connect();
     }
@@ -351,10 +390,8 @@
         note('stop');
         wantPlay = false;
         pausedAt = 0;
-        published = '';
+        published = null;
         clearRetry();
-        clearInterval(ticker);
-        ticker = null;
         releaseElement();
         setSessionHandlers(false);
         setPlaybackState('none');
@@ -391,7 +428,8 @@
     }
 
     function tick() {
-        publishMetadata();
+        const info = observeStation();
+        if (wantPlay) publishMetadata(info);
         const now = performance.now();
         if (!wantPlay) {
             if (pausedAt && now - pausedAt > PAUSE_RELEASE_MS) stop();
@@ -418,6 +456,11 @@
 
     // ---- mode switch ----
 
+    function setTicker(active) {
+        clearInterval(ticker);
+        ticker = active ? setInterval(tick, TICK_MS) : null;
+    }
+
     function updateButton() {
         const button = document.getElementById(BUTTON_ID);
         if (!button) return;
@@ -431,6 +474,7 @@
         note('disabled');
         stop();
         enabled = false;
+        setTicker(false);
         document.getElementById(BUTTON_ID)?.remove();
         toast('warning', 'Not available on this server. Tap Play for standard audio.');
     }
@@ -453,11 +497,13 @@
         note('mode', { enabled: value });
         if (value) {
             enabled = true;
+            setTicker(true);
             if (stopStandardPlayer()) start();
         } else {
             const wasPlaying = wantPlay;
             stop();
             enabled = false;
+            setTicker(false);
             if (wasPlaying) startStandardPlayer();
         }
         try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0'); } catch (_) { /* storage unavailable */ }
@@ -481,6 +527,7 @@
         addButton(BUTTON_ID, 80, () => setEnabled(!enabled));
         if (debug) addButton(`${BUTTON_ID}-log`, 124, saveReport).textContent = 'Save log';
         updateButton();
+        setTicker(enabled);
         checkServer();
     }
 

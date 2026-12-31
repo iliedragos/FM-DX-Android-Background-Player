@@ -2,7 +2,7 @@
 
 FM-DX Webserver plugin that adds Android media player controls and keeps audio playing in the background.
 
-**Status: in development (0.1.2, test build).** Background playback and the Android controls have not been
+**Status: in development (0.1.3, test build).** Background playback and the Android controls have not been
 confirmed on a phone yet. See the [phone test](docs/PHONE_TEST.md) and the [lab results](docs/LAB_RESULTS.md).
 
 ## How it works

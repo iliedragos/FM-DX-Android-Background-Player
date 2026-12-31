@@ -105,7 +105,7 @@ function page({ stored = null, userAgent = 'Android', mediaSession = true, playb
         standardPlay: () => vm.runInContext('createStream()', context),
         stored: () => stored,
         audio: () => elements.at(-1),
-        lock: (value) => { now = value; }
+        lock: (value) => { for (const timer of timers.values()) timer.at += value - now; now = value; }
     };
 }
 
@@ -147,7 +147,7 @@ test('page button toggles playback and never reaches the core handler', () => {
     assert.equal(p.click(), true);
     assert.equal(p.audio().src, '');
     assert.equal(p.icon.set.has('fa-play'), true);
-    assert.equal(p.timers.size, 0);
+    assert.equal(p.timers.size, 1);
 });
 
 test('session pause keeps the element and play returns to a new live connection', async () => {
@@ -174,7 +174,7 @@ test('a long pause releases the connection', async () => {
     p.handlers.pause();
     await p.advance(11 * 60 * 1000);
     assert.equal(p.audio().src, '');
-    assert.equal(p.timers.size, 0);
+    assert.equal(p.timers.size, 1);
 });
 
 test('a system interruption is respected; a system resume reconnects to live', async () => {
@@ -239,7 +239,7 @@ test('a rejected play asks for a tap and stops retrying', async () => {
     p.handlers.play();
     await flush();
     assert.equal(p.calls.toasts.at(-1)[1], 'Tap Play to resume.');
-    assert.equal(p.timers.size, 0);
+    assert.equal(p.timers.size, 1);
 });
 
 test('events of a released element are ignored', () => {
@@ -249,24 +249,48 @@ test('events of a released element are ignored', () => {
     p.click();
     old.fire('error');
     old.fire('playing');
-    assert.equal(p.timers.size, 0);
+    assert.equal(p.timers.size, 1);
     assert.equal(p.icon.set.has('fa-play'), true);
 });
 
-test('metadata uses stable PS, clears it on retune and falls back to frequency', async () => {
+test('metadata: one update once details settle, no partial or repeated text', async () => {
     const p = page({ stored: '1' });
-    const metadata = () => p.context.navigator.mediaSession.metadata;
-    p.context.parsedData = { freq: '91.600', ps: 'PLAY____', rt0: '<b>Hi</b>\u0007', rt1: '' };
+    const session = p.context.navigator.mediaSession;
+    let updates = 0;
+    let current = null;
+    Object.defineProperty(session, 'metadata', { get: () => current, set(value) { current = value; if (value) updates++; } });
+    const run = async (ms) => { for (let t = 0; t < ms; t += 2000) { p.audio().currentTime++; await p.advance(2000); } };
+    const data = p.context.parsedData = { freq: '91.600', ps: 'PLAY____', rt0: 'Pub', rt1: 'Old message', rt_flag: 0 };
     p.click();
-    assert.equal(metadata().title, 'FM-DX · 91.60 MHz');
-    p.audio().currentTime = 1;
-    await p.advance(2000);
-    assert.equal(metadata().title, 'PLAY');
-    assert.equal(metadata().artist, '<b>Hi</b>');
+    assert.equal(current.title, 'FM-DX · 91.60 MHz');
+    data.rt0 = 'Publicit';
+    await run(2000);
+    data.rt0 = '<b>Publicitate</b>\u0007';
+    await run(4000);
+    assert.equal(updates, 1, 'partial text is not published');
+    await run(4000);
+    assert.deepEqual([updates, current.title, current.artist], [2, 'PLAY', '<b>Publicitate</b>']);
+    await run(60000);
+    assert.equal(updates, 2);
+    data.rt_flag = 1;
+    await run(8000);
+    assert.deepEqual([updates, current.artist], [3, 'Old message']);
+    data.rt1 = 'Next message';
+    await run(8000);
+    assert.equal(updates, 3, 'updates are limited');
+    await run(14000);
+    assert.deepEqual([updates, current.artist], [4, 'Next message']);
     p.context.parsedData = { freq: '100.100', ps: '?', rt0: '', rt1: '' };
-    p.audio().currentTime = 2;
-    await p.advance(2000);
-    assert.equal(metadata().title, 'FM-DX · 100.10 MHz');
+    await run(2000);
+    assert.deepEqual([updates, current.title, current.artist], [5, 'FM-DX · 100.10 MHz', '100.10 MHz']);
+});
+
+test('details that settled before Play need a single update', async () => {
+    const p = page({ stored: '1' });
+    p.context.parsedData = { freq: '91.600', ps: 'PLAY', rt0: 'Text', rt1: '' };
+    await p.advance(8000);
+    p.click();
+    assert.deepEqual([p.context.navigator.mediaSession.metadata.title, p.context.navigator.mediaSession.metadata.artist], ['PLAY', 'Text']);
 });
 
 test('works without Media Session', () => {
@@ -360,7 +384,7 @@ test('a repeated Play command does not reconnect', () => {
 test('station logo becomes the artwork and never outlives its frequency', async () => {
     const p = page({ stored: '1' });
     const artwork = () => p.context.navigator.mediaSession.metadata.artwork[0];
-    const next = async () => { p.audio().currentTime++; await p.advance(2000); };
+    const next = async (ms = 26000) => { for (let t = 0; t < ms; t += 2000) { p.audio().currentTime++; await p.advance(2000); } };
     p.context.parsedData = { freq: '91.600', ps: '' };
     p.click();
     assert.match(artwork().src, /openradio/);
@@ -369,10 +393,10 @@ test('station logo becomes the artwork and never outlives its frequency', async 
     assert.equal(artwork().src, 'data:image/png;base64,LOGO');
     assert.deepEqual(p.calls.drawn, [26, 141, 461, 230]);
     p.context.parsedData = { freq: '100.100', ps: '' };
-    await next();
+    await next(2000);
     assert.match(artwork().src, /openradio/);
     p.setLogo({ src: 'http://host/logos/E190.svg', frequency: '100.1' });
-    await next();
+    await next(8000);
     assert.match(artwork().src, /openradio/, 'the old image is not reused right after retuning');
     p.setLogo({ src: 'https://logos.example/A.png', frequency: '100.1', remote: true });
     await next();
