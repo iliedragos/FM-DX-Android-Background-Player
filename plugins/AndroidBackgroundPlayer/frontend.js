@@ -9,7 +9,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '0.1.5';
+    const VERSION = '1.0.0';
     const STREAM_URL = 'android-background-player/live.mp3';
     const STORAGE_KEY = 'androidBackgroundPlayer.enabled';
     const BUTTON_ID = 'android-background-player-toggle';

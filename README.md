@@ -2,9 +2,8 @@
 
 FM-DX Webserver plugin that adds Android media player controls and keeps audio playing in the background.
 
-**Status: in development (0.1.5, test build).** On a Galaxy S25, the Android media player appears in Chrome and in
-Samsung Internet. Playback with the screen locked has not been confirmed yet. See the [phone test](docs/PHONE_TEST.md)
-and the [lab results](docs/LAB_RESULTS.md).
+Version **1.0.0**. Works in Chrome and Samsung Internet on Android, with the native FM-DX audio engine and with the OPUS
+plugin. See the [changelog](CHANGELOG.md).
 
 ## How it works
 
@@ -26,7 +25,8 @@ browsers can keep playing and show in the system media controls.
 
 ### Install
 
-1. Download this repository (**Code > Download ZIP**) and extract it.
+1. Download the plugin archive from the [latest release](https://github.com/iliedragos/FM-DX-Android-Background-Player/releases/latest)
+   and extract it.
 2. Copy the contents of its `plugins/` folder into the `plugins/` folder of FM-DX Webserver. You should have
    `plugins/AndroidBackgroundPlayer.js` and the folder `plugins/AndroidBackgroundPlayer/`.
 3. Restart FM-DX Webserver.
@@ -61,7 +61,7 @@ Disable the plugin in the admin panel, delete `AndroidBackgroundPlayer.js` and `
 | Station logo missing | Install the Station Logo plugin. Unknown stations show the FM-DX image. |
 | Something else | Add `?abpDebug=1` to the address, repeat the problem, tap **Save log** and attach the file to an issue. |
 
-## Limitations
+## Good to know
 
 - Audio is MP3 in this mode, also when the OPUS plugin is active, and its delay is longer.
 - Equalizer, VU meter, analyser and recorder plugins that read the original player get no signal in this mode.
